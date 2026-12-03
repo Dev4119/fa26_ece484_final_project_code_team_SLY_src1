@@ -1,0 +1,40 @@
+{
+  "case": "bend",
+  "local_pose": null,
+  "engineering_probe": false,
+  "passed": true,
+  "successful_enables": 1,
+  "odom_finish_crossings_s": [],
+  "odom_distance_m": 34.053899824331204,
+  "route_length_m": 137.53098008824506,
+  "progress_m": 33.95234450191964,
+  "minimum_body_tire_margin_m": 0.5024274581084589,
+  "timed_stops": [],
+  "finish_crossings_s": [],
+  "checkpoints": [],
+  "lap_times_s": [],
+  "elapsed_with_stops_s": 264.64,
+  "final_measured_speed_m_s": 0.009723175595512164,
+  "control_states": [
+    "WAIT_LANE",
+    "LANE_TRACK"
+  ],
+  "footprint_excursions": {
+    "intervals_s": [],
+    "max_outside_m": 0.0,
+    "outside_s": 0,
+    "all_ended_inside": true
+  },
+  "driving_passed": true,
+  "driving_issues": [],
+  "reason": "FINISHED_STATIONARY",
+  "wall_s": 462.97770476399455,
+  "sha256": "be1d293ee3ffc8d333bbf34839465f8f7b716e8a1559c58292b255d55f9eb284",
+  "requires_observation_audit": true,
+  "observation_issues": [],
+  "evidence_sha256": {
+    "object_audit.json": "d866bb5a3d673aa7f6becaa48b82fed149e6ad2abcb630bbe64bb6ad35277af3",
+    "media_summary.json": "d48035ee7ded27b67307cb4a91809a62dd0359172edac9f0d4fc00bf2f2524e1",
+    "driving_version.json": "3e422068d069d70a01989344c70310ab2d0272b3b566da3dd95b675368db12da"
+  }
+}

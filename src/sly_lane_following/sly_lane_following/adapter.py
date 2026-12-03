@@ -15,7 +15,7 @@ from .control import CommandGate, front_to_steering_wheel
 
 
 class Adapter(Node):
-    def __init__(self):
+    def __init__(self, *, mission_adapter=False):
         super().__init__('sly_platform_adapter')
         self.declare_parameter('platform','sim')
         self.declare_parameter('dry_run',True)
@@ -24,6 +24,15 @@ class Adapter(Node):
         self.declare_parameter('adaptive_speed',False)
         self.platform=self.get_parameter('platform').value
         self.dry=self.get_parameter('dry_run').value
+        if mission_adapter:
+            self.profile=self.declare_parameter('mission_profile','commissioning').value
+            mode=self.declare_parameter('start_mode','wait_lane').value
+            if self.profile not in ('commissioning','marked_lap'):
+                raise ValueError('Unknown mission profile')
+            if self.platform=='sim' and not self.get_parameter('use_sim_time').value:
+                raise ValueError('Highbay mission requires use_sim_time=true')
+            if self.platform=='e4' and (self.profile!='marked_lap' or mode!='wait_lane' or self.get_parameter('use_sim_time').value):
+                raise ValueError('Physical e4 mission requires marked_lap, wait_lane, and vehicle time')
         if self.platform not in ('sim','e4'):raise ValueError('platform must be sim or e4')
         self.request=None;self.received=-math.inf;self.feedback_time=-math.inf
         self.speed=0.;self.override=False;self.report_times={};self.enabled_report=False;self.bus_fault=False
@@ -53,6 +62,8 @@ class Adapter(Node):
             if path:self.cfg=yaml.safe_load(Path(path).read_text())
             self.gate.max_speed=float(self.cfg.get('max_speed',.2))
             self.gate.max_steering=float(self.cfg.get('max_front_steering',.25))
+            if mission_adapter and not self.dry and self.cfg.get('vehicle_id')!='GEM07':
+                raise ValueError('Active e4 traffic control requires the GEM07 profile')
             if not self.dry and not self.hardware_ready():
                 if not self.get_parameter('unverified_observe').value:
                     raise ValueError('Hardware profile unverified: remain dry_run until direction, speed and braking are tested')

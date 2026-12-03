@@ -1,14 +1,12 @@
 # Team SLY — ECE484 GEM Final Project
 
-Current stage: **Milestone 3 monocular lane-following development**. An optional visual Pure Pursuit controller now projects observed lane centres into rear-axle ground coordinates using model-based camera geometry. The original image controller remains available. Official e4 installation geometry is the accepted nominal default; simulation uses its own e2 geometry.
+## Milestone 4 · GEM07 与 Highbay 两圈
 
-**Milestone 3 is not complete.** The Highbay straight-and-combination-bend route has passed three independent simulation runs. Recorded-data acceptance and physical vehicle testing remain outstanding. No physical autonomous lane-following test has been performed in this work.
+本版本包含 GEM07 运行所需的源码、车道与目标检测权重、V4 人框回归系数和车辆配置。在有标线的 Highbay 起点一次使能，仿真车辆连续两圈各完成一次 STOP 停车并自动恢复，车头分别停在线前 0.360 m 和 0.369 m。GEM07 实车两圈仍待现场验证。
 
-[Project website](https://safeautonomy-illinois-students.github.io/fa26_ece484_final_project_site_team_SLY/) · [Course requirement](https://safeautonomy-illinois.github.io/ece484-site/fall-2026/projects/robotaxi/) · [中文启动与上车指南](MILESTONE3.md) · [本地试验报告](results/single_boundary/report.md)
+[实车操作指南](E4_QUICKSTART_ZH.md) · [实车排障交接](E4_AI_HANDOFF_ZH.md) · [Highbay 验收记录](sim/milestone4/qualification_v4/two_laps.json) · [验收版本与模型哈希](sim/milestone4/qualification_v4/driving_version.json) · [项目网站](https://safeautonomy-illinois-students.github.io/fa26_ece484_final_project_site_team_SLY/)
 
-当前代码包含ENet车道识别、视觉Pure Pursuit、Highbay曲率预瞄调速及e4 PACMod启停准备。最新Highbay版本完成一次独立整圈，到终点882.418秒；实车尚未验收。实车命令见 [E4_QUICKSTART_ZH.md](E4_QUICKSTART_ZH.md)，网页版AI排障背景见 [E4_AI_HANDOFF_ZH.md](E4_AI_HANDOFF_ZH.md)。v3及可选night扩容权重均随仓库提供，默认仍为v3。以下历史报告、原始数据和视频在Git忽略的 `results/`，不随代码上传。
-
-## 最新发布状态（2026-11-18）
+## Milestone 3 历史发布记录（2026-11-18）
 
 发布前完整单元测试：**295通过、1跳过**；跳过项要求真实Torch1.13环境，既有兼容报告单独覆盖。两套权重、官方e4投影、Pure Pursuit公式、实车配置和硬件验证门槛未改。
 

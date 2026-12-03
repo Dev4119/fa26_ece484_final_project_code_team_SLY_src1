@@ -4,7 +4,7 @@ set -eo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-help}"
 if [[ "$action" == help ]]; then
-  echo 'Usage: bash scripts/e4.sh diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'Usage: bash scripts/e4.sh session|diagnose-session|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
   exit 0
 fi
 model=v3
@@ -58,6 +58,14 @@ case "$action" in
     [[ -x /usr/bin/colcon ]] || fail 'System colcon is missing; no packages were installed automatically.'
     # Build with the vehicle system Python; the inference interpreter is explicit.
     exec /usr/bin/colcon build --base-paths src --packages-select sly_lane_following --symlink-install
+    ;;
+  diagnose-session)
+    check_ros
+    exec "$python_bin" "$root/scripts/e4_session.py" --preflight
+    ;;
+  session)
+    check_ros
+    exec "$python_bin" "$root/scripts/e4_session.py"
     ;;
   camera) exec ros2 launch depthai_ros_driver rgbd_pcl.launch.py parent_frame:=oak_link ;;
   dbw) exec ros2 launch basic_launch dbw_only.launch.py ;;

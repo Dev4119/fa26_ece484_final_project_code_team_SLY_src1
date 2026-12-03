@@ -1,4 +1,55 @@
-# GEM e4 实车操作
+# GEM07 实车操作
+
+## Milestone 4 标线起步与 STOP 停车
+
+GEM07 使用 Humble、官方驱动工作区（默认 `~/gem_ws`）和车上已有的推理环境。下面的 `session` 默认使用 GPU、ENet v3、YOLO11n 和 V4 行人／锥桶模型。权重、检测配置和 ROI 文件随普通 Git 拉取。
+
+**终端一 · 更新、构建并开始录包**
+
+已有个人公开仓库克隆时，在车辆静止、上一次会话已结束后执行：
+
+```bash
+cd ~/sly_public && git pull --ff-only && bash scripts/e4.sh build && bash scripts/e4.sh session
+```
+
+首次部署请改用：
+
+```bash
+git clone https://github.com/learningintheworld/fa26_ece484_final_project_code_team_SLY.git ~/sly_public &&
+cd ~/sly_public && bash scripts/e4.sh build && bash scripts/e4.sh session
+```
+
+保持终端一打开。`session` 自动开始录包，启动或复用相机、Ouster、DBW 和手柄输入，并启动感知与控制适配器。先关闭旧的主动适配器和官方手柄驾驶 demo，确保只有一个 PACMod 命令来源。
+
+**终端二 · 使能**
+
+等终端一显示 `RECORDING`，确认车辆静止、处于空挡、面前有可跟踪车道且点云净空有效。持续按住手柄许可键（GEM07 配置为 `/joy.buttons[4]`），再执行：
+
+```bash
+cd ~/sly_public && bash scripts/e4.sh enable
+```
+
+服务返回 `success=True` 表示已接受本次使能。`RECORDING` 表示录包订阅已建立。车辆在 STOP 牌前的交通停车由程序控制，满足保持和通行条件后自动恢复。
+
+**终端二 · 结束本次行驶**
+
+本次两圈自动计圈已在 Highbay 验证。GEM07 在现场终点由操作员发出停车请求：
+
+```bash
+bash scripts/e4.sh stop
+```
+
+等待车辆停稳、回到空挡并禁用，让终端一自行收尾。会话日志、模型哈希和分卷录包位于 `results/e4/gem07_*/`。异常时参阅 [GEM07 排障指南](E4_AI_HANDOFF_ZH.md)。
+
+**部署依赖。** 在车载 Humble 的同一 Python 3.10 环境确认 `torch`、`torchvision`、`ultralytics`、`cv_bridge` 和 `pacmod2_msgs` 可导入。项目验证使用 `ultralytics 8.3.203`；车载人员按现有 Torch、TorchVision 和 CUDA 配套版本安装缺项。会话启动时会实际运行 ENet 前向并检查目标权重。下面命令可读取解释器和依赖版本。
+
+```bash
+python3 -c "import torch, torchvision, ultralytics; print(torch.__version__, torchvision.__version__, ultralytics.__version__)"
+```
+
+可用 `SLY_PYTHON` 指定已有解释器；`SLY_STOP_WEIGHTS`、`SLY_ROAD_USER_WEIGHTS` 覆盖上述文件位置，后者读取同目录的同名 JSON 和该 JSON 指定的 ROI 文件。可先在驻车状态执行 `bash scripts/e4.sh diagnose-session`，实际加载 ENet 及两份 YOLO 权重并在指定设备完成前向。使用 V4 时，`ROI_FORWARD_OK` 表示预检还处理了一个测试人物框；该指令无需启动车辆节点。人员安排安装依赖时优先保留车载 Torch、TorchVision、CUDA 和 ROS 二进制库。CPU 包或 CUDA 版 TorchVision 需与当前 Torch 对应，不能直接复制笔记本虚拟环境。停车观察 CPU 路径可用 `SLY_VISION_DEVICE=cpu bash scripts/e4.sh session`。默认使用 CUDA。实车控制沿用 0.2 m/s 上限；GEM07 的制动与油门参数见 [GEM07 配置](src/sly_lane_following/config/e4_gem07.yaml)。车辆前端距基准点 1.835 m 为名义几何，牌线纵向偏置暂取 0 m。Humble mock 测试覆盖消息、状态机与录包，真实制动位置以现场测量为准。
+
+## 旧版车道跟随与分终端调试
 
 观察模式不要求运行joy：未按手柄或缺少手柄消息仅记录为 `operator_permission`（HELD/RELEASED/INPUT_STALE），不再覆盖主要故障。`operator_permission_required: False` 表示仅观察；主动模式仍要求持续手柄许可，未提供无手柄主动驾驶模式。CAN和反馈故障检查不变。
 

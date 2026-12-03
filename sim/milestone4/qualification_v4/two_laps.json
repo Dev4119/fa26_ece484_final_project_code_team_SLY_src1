@@ -1,0 +1,113 @@
+{
+  "case": "two_laps",
+  "local_pose": null,
+  "engineering_probe": false,
+  "passed": true,
+  "successful_enables": 1,
+  "automatic_terminal_release_s": 1801.94,
+  "odom_finish_crossings_s": [
+    895.6,
+    1791.64
+  ],
+  "odom_distance_m": 273.49166796490175,
+  "route_length_m": 137.53098008824506,
+  "progress_m": 275.19302106625753,
+  "minimum_body_tire_margin_m": 0.11536995000811869,
+  "timed_stops": [
+    {
+      "approach_s": 860.55,
+      "resume_s": 881.4,
+      "resume_x": -18.80220123405314,
+      "resume_y": 0.0007129832841029788,
+      "bumper_gap_m": 0.36004301185465337,
+      "stationary_s": 8.100000000000023,
+      "minimum_abs_speed_m_s": 0.0,
+      "zero_speed_tolerance_m_s": 1e-06,
+      "observed_literal_zero": true,
+      "passed": true
+    },
+    {
+      "approach_s": 1752.85,
+      "resume_s": 1773.7,
+      "resume_x": -18.8114723889199,
+      "resume_y": 0.00017727234498001644,
+      "bumper_gap_m": 0.36945721786887376,
+      "stationary_s": 8.100000000000136,
+      "minimum_abs_speed_m_s": 0.0,
+      "zero_speed_tolerance_m_s": 1e-06,
+      "observed_literal_zero": true,
+      "passed": true
+    }
+  ],
+  "finish_crossings_s": [
+    895.6,
+    1791.64
+  ],
+  "checkpoints": [
+    {
+      "index": 1,
+      "t": 266.34
+    },
+    {
+      "index": 2,
+      "t": 527.1
+    },
+    {
+      "index": 3,
+      "t": 811.6
+    },
+    {
+      "index": 4,
+      "t": 895.6
+    },
+    {
+      "index": 5,
+      "t": 1157.6
+    },
+    {
+      "index": 6,
+      "t": 1419.44
+    },
+    {
+      "index": 7,
+      "t": 1703.9
+    },
+    {
+      "index": 8,
+      "t": 1791.64
+    }
+  ],
+  "lap_times_s": [
+    894.72,
+    896.0400000000001
+  ],
+  "elapsed_with_stops_s": 1801.56,
+  "final_measured_speed_m_s": 0.0,
+  "control_states": [
+    "WAIT_LANE",
+    "LANE_TRACK",
+    "CACHED_PATH",
+    "STOP_APPROACH",
+    "STOP_HOLD",
+    "RESUME",
+    "STOPPED"
+  ],
+  "footprint_excursions": {
+    "intervals_s": [],
+    "max_outside_m": 0.0,
+    "outside_s": 0,
+    "all_ended_inside": true
+  },
+  "driving_passed": true,
+  "driving_issues": [],
+  "reason": "FINISHED_STATIONARY",
+  "wall_s": 3103.295558842001,
+  "sha256": "be1d293ee3ffc8d333bbf34839465f8f7b716e8a1559c58292b255d55f9eb284",
+  "requires_observation_audit": true,
+  "observation_issues": [],
+  "evidence_sha256": {
+    "object_audit.json": "1403e35ba9b736d5b66aea42015bcd3a37696bb193bb2fc179385e15c4b0fcb2",
+    "media_summary.json": "7aec3aed438d4ddae744c93456d715a74190f907665088c73b2ee35c9162e4ad",
+    "driving_version.json": "3e422068d069d70a01989344c70310ab2d0272b3b566da3dd95b675368db12da"
+  }
+}
