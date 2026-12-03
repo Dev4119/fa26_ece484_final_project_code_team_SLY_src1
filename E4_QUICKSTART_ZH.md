@@ -1,5 +1,20 @@
 # GEM07 实车操作
 
+## 十分钟现场测试
+
+在 GEM07 图形桌面使用 GNOME Terminal。更新后先执行一次：
+
+```bash
+cd ~/sly_public && git pull --ff-only && bash scripts/e4.sh build
+```
+
+| 现场任务 | 在仓库目录执行 | 操作 |
+|---|---|---|
+| 自主驾驶短测，同时保存终端日志与融合录包 | `bash scripts/e4_quick_test.sh` | 确认 record 窗口持续写入，stack 当前显示 `AWAIT_OPERATOR`，车辆静止、空挡、前方可通行，再在 enable 窗口输入 `ENABLE`。该窗口 Ctrl+C 请求停车。 |
+| 用方向盘和踏板手动跑圈，同时记录 SLY 纯感知 | `bash scripts/e4_quick_test.sh record-lap` | 启动设备、fusion 录包和纯感知三个窗口。确认 record 持续写入、perception 显示 `INPUTS_FRESH` 后，手动开一两圈。 |
+
+两种入口均默认使用 night 和 cuda-private。傍晚使用 v3 时在命令末尾加 `v3`。切换模式前先停稳、退出上一组进程。停车后让录包多录几秒，在 record 窗口按 Ctrl+C，等到 `Finalized` 再退出其他窗口。将启动时显示的整个 `results/e4/auto_*` 或 `results/e4/manual_*` 目录复制到笔记本，里面有版本、各终端日志、会话事件和完整录包分卷。手动模式由驾驶员控制，记录实测车速、挡位和方向盘反馈。
+
 ## Milestone 4 · GEM07 四终端
 
 每个终端先执行 `cd ~/sly_public`。更新后执行一次 `git pull --ff-only && bash scripts/e4.sh build`。首次使用 GPU，先按下方“GPU 快速处理”验证两类模型。
