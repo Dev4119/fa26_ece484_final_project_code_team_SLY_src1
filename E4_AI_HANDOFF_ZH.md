@@ -2,7 +2,7 @@
 
 ## GEM07 会话排障
 
-标线赛道入口为 `bash scripts/e4.sh session`；准备完成后另开终端执行 `bash scripts/e4.sh enable`。正常结束调用 `bash scripts/e4.sh stop`。两条命令应在 `~/sly_public` 下执行。先确认操作员使用的是新会话还是下文旧的 `drive`，它们的配置不同。
+标线赛道入口为 `bash scripts/e4.sh session`；准备完成后另开终端执行 `bash scripts/e4.sh enable`。无手柄时用 `session --permit keyboard` 搭配 `enable --keyboard`，在本机交互终端持续按住空格。驻车观察用 `session --observe`。正常结束调用 `bash scripts/e4.sh stop`。两条命令应在 `~/sly_public` 下执行。先确认操作员使用的是新会话还是下文旧的 `drive`，它们的配置不同。
 
 | 现场表现 | 先取的证据 |
 |---|---|
@@ -10,7 +10,7 @@
 | 尚未出现 `RECORDING` | 查看 `recorder.log` 和 `events.jsonl`，核对 Ouster、RGB、PACMod、感知输出订阅和 `/sly/objects/model_status`。对照会话中的 `model_manifest.json` 与 ROS 就绪消息的 `road_user_sha256`、`road_user_metadata_sha256`、`road_user_roi_sha256` 和 `road_user_roi_version`。相同网络权重搭配不同 ROI 会得到不同检测框。 |
 | 使能被拒绝或主动停车 | 提供服务完整应答及 `/sly/control/status` 的 `state`、`reason`、`e4_state`、`recording_fresh`、`hardware_fault`。首次故障会进入同目录的 `events.jsonl`。 |
 | 停车牌后迟迟未恢复 | 检查三次独立激光测量、`sign_station_m`、车速原始反馈、车道有效性与路径内净空。GEM07 保持时请求零速和制动，保留 Drive；达到零速且停稳满 2 s 后才能自动恢复。 |
-| 人工接管或总线中断 | 接管优先。区分 `MANUAL_OVERRIDE`、`DEADMAN_RELEASED`、`STALE_VEHICLE_SPEED` 与 `STALE_PACMOD_FEEDBACK`。这些事件结束当前授权，保留接管或制动记录。 |
+| 人工接管或总线中断 | 接管优先。区分 `MANUAL_OVERRIDE`、`DEADMAN_RELEASED`（手柄）、`KEYBOARD_PERMISSION_LOST`（检查空格连发和终端）、`STALE_VEHICLE_SPEED` 与 `STALE_PACMOD_FEEDBACK`。这些事件结束当前授权，保留接管或制动记录。 |
 
 ```bash
 cd ~/sly_public
@@ -19,7 +19,7 @@ ls -td results/e4/gem07_* | head -1
 
 请带回该次会话的 `model_manifest.json`、`events.jsonl`、`adapter.log`、`objects.log`、`recorder.log` 和 `bag/metadata.yaml`；需要复核时间对齐时保留对应 bag 分卷。1 GiB 为单个分卷上限，磁盘保护保留 2 GiB。实车录制的车速与现场测得的停车位置才可用于现场验收。旧版单独启停说明见下。
 
-观察模式不要求运行joy：未按手柄或缺少手柄消息仅记录为 `operator_permission`（HELD/RELEASED/INPUT_STALE），不再覆盖主要故障。`operator_permission_required: False` 表示仅观察；主动模式仍要求持续手柄许可，未提供无手柄主动驾驶模式。CAN和反馈故障检查不变。
+观察模式不要求运行joy：未按手柄或缺少手柄消息仅记录为 `operator_permission`（HELD/RELEASED/INPUT_STALE），不再覆盖主要故障。`operator_permission_required: False` 表示仅观察；旧版独立 drive 入口仍要求持续手柄许可。CAN和反馈故障检查不变。
 
 本版 `bash scripts/e4.sh drive` 在硬件配置未验证时进入 `UNVERIFIED_OBSERVE`：进程继续接收反馈，状态显示 `dry_run: True`，不创建执行器命令发布者，`enable` 被拒绝。中心线恢复或运行中修改YAML均不会自动转为主动模式；现场验证完成后需重新启动。原生主动入口仍默认拒绝未验证配置。
 
@@ -169,7 +169,7 @@ sha256sum models/enet_v3.pth
 
 ### B. CUDA/GPU 失败
 
-已出现过：`Could not load library libcublasLt.so.12`。它说明所需动态库无法加载，不证明没有 GPU。此前显示 cu117，而错误请求 CUDA 12 库，环境混用只是待验证假设。
+已出现过：`Could not load library libcublasLt.so.12`。它说明所需动态库无法加载，不证明没有 GPU。此前显示 cu117，而错误请求 CUDA 12 库，来源尚待定位。停车时先用 `bash scripts/e4.sh diagnose-session --device cuda-local` 检查当前 wheel 的配套库，再用 `--device cpu` 对照；记录首个失败的模型或算子。
 
 ```bash
 nvidia-smi

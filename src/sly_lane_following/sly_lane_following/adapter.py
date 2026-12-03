@@ -34,6 +34,9 @@ class Adapter(Node):
             if self.platform=='e4' and (self.profile!='marked_lap' or mode!='wait_lane' or self.get_parameter('use_sim_time').value):
                 raise ValueError('Physical e4 mission requires marked_lap, wait_lane, and vehicle time')
         if self.platform not in ('sim','e4'):raise ValueError('platform must be sim or e4')
+        self.operator_input='joy'
+        self.keyboard_session=''
+        self.key_stamp=-math.inf
         self.request=None;self.received=-math.inf;self.feedback_time=-math.inf
         self.speed=0.;self.override=False;self.report_times={};self.enabled_report=False;self.bus_fault=False
         self.brake=0.;self.gear=0;self.deadman=False;self.joy_time=-math.inf
@@ -74,7 +77,19 @@ class Adapter(Node):
             self.create_subscription(SystemRptFloat,'/pacmod/steering_rpt',lambda m:self.report('steering',m),10)
             self.create_subscription(SystemRptFloat,'/pacmod/brake_rpt',lambda m:self.report('brake',m),10)
             self.create_subscription(SystemRptInt,'/pacmod/shift_rpt',lambda m:self.report('gear',m),10)
-            self.create_subscription(Joy,'/joy',self.on_joy,10)
+            if mission_adapter:
+                self.operator_input=self.declare_parameter('operator_input','joy').value
+                self.keyboard_session=self.declare_parameter('keyboard_session','').value
+            if self.operator_input not in ('keyboard','joy'):
+                raise ValueError('Unknown operator input')
+            if self.operator_input=='keyboard':
+                if not self.dry:
+                    if not self.keyboard_session:
+                        raise ValueError('Keyboard permission requires a session identifier')
+                    from std_msgs.msg import Header
+                    self.create_subscription(Header,'/sly/operator/key_permission',self.on_key_permission,1)
+            elif not (mission_adapter and self.dry):
+                self.create_subscription(Joy,'/joy',self.on_joy,10)
             self.command_topics=['/pacmod/global_cmd','/pacmod/accel_cmd','/pacmod/brake_cmd','/pacmod/steering_cmd','/pacmod/shift_cmd']
             if not self.dry:
                 for key,typ in [('global',GlobalCmd),('accel',SystemCmdFloat),('brake',SystemCmdFloat),('steering',PositionWithSpeed),('shift',SystemCmdInt)]:
@@ -119,6 +134,28 @@ class Adapter(Node):
     def on_joy(self,m):
         button=int(self.cfg.get('deadman_button',4))
         self.deadman=0<=button<len(m.buttons) and bool(m.buttons[button]);self.joy_time=self.age_clock()
+    def on_key_permission(self,msg):
+        session,_,state=msg.frame_id.partition('/')
+        if session!=self.keyboard_session:
+            return
+        stamp=msg.stamp.sec+msg.stamp.nanosec*1e-9
+        if stamp<=self.key_stamp or not 0<=self.now()-stamp<=.35:
+            return
+        # Never let a late key event revive an already-expired, armed lease.
+        expired=self.gate.enabled and not self.permission_held()
+        self.key_stamp=stamp
+        self.joy_time=self.age_clock()
+        self.deadman=state=='held'
+        if self.gate.enabled and (not self.deadman or expired):
+            self.mission.stop('KEYBOARD_PERMISSION_LOST')
+
+    def permission_held(self):
+        age=self.age_clock()-self.joy_time
+        if self.operator_input=='keyboard':
+            return (self.deadman and 0<=age<=.35 and 0<=self.now()-self.key_stamp<=.35
+                    and self.count_publishers('/sly/operator/key_permission')==1)
+        return self.deadman and 0<=age<=.5
+
     def competing(self):
         own=0 if self.dry else 1
         return any(self.count_publishers(t)>own for t in self.command_topics)
@@ -129,7 +166,8 @@ class Adapter(Node):
         if self.platform=='e4':
             if self.bus_fault:self.hardware_fault='PACMOD_BUS_FAULT'
             elif any(age-self.report_times.get(k,-math.inf)>.5 for k in ('global','steering','brake','gear')):self.hardware_fault='STALE_PACMOD_FEEDBACK'
-            elif not self.dry and (age-self.joy_time>.5 or not self.deadman):self.hardware_fault='DEADMAN_RELEASED'
+            elif not self.dry and not self.permission_held():
+                self.hardware_fault=('KEYBOARD_PERMISSION_LOST' if self.operator_input=='keyboard' else 'DEADMAN_RELEASED')
         return dict(override=blocked,competing=self.competing())
     def gate_input(self):
         # Check both source timestamp and independent receipt age.

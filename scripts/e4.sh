@@ -5,8 +5,16 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-help}"
 if [[ "$action" == help ]]; then
   echo 'Usage: bash scripts/e4.sh session|diagnose-session|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'session [--permit joy|keyboard] [--observe] [--start-mode wait_lane] [--device cuda|cuda-local|cpu] [--model v3|night]'
+  echo 'diagnose-session [--device cuda|cuda-local|cpu] [--model v3|night] | enable [--keyboard]'
   exit 0
 fi
+shift
+case "$action" in
+  session|diagnose-session) ;;
+  enable) [[ $# == 0 || ( $# == 1 && $1 == --keyboard ) ]] || { echo 'Usage: enable [--keyboard]' >&2; exit 2; } ;;
+  *) [[ $# == 0 ]] || { echo "Unexpected arguments for $action" >&2; exit 2; } ;;
+esac
 model=v3
 case "$action" in vision-night|vision-night-cpu|diagnose-night) model=night ;; esac
 # Preserve the caller's selected Python, but discard inherited ROS overlays.
@@ -61,11 +69,11 @@ case "$action" in
     ;;
   diagnose-session)
     check_ros
-    exec "$python_bin" "$root/scripts/e4_session.py" --preflight
+    exec "$python_bin" "$root/scripts/e4_session.py" --preflight "$@"
     ;;
   session)
     check_ros
-    exec "$python_bin" "$root/scripts/e4_session.py"
+    exec "$python_bin" "$root/scripts/e4_session.py" "$@"
     ;;
   camera) exec ros2 launch depthai_ros_driver rgbd_pcl.launch.py parent_frame:=oak_link ;;
   dbw) exec ros2 launch basic_launch dbw_only.launch.py ;;
@@ -108,6 +116,9 @@ case "$action" in
       /pacmod/global_cmd /pacmod/accel_cmd /pacmod/brake_cmd /pacmod/steering_cmd /pacmod/shift_cmd
     ;;
   enable|stop)
+    if [[ "$action" == enable && "${1:-}" == --keyboard ]]; then
+      exec "$python_bin" "$root/scripts/e4_keyboard.py"
+    fi
     value=false
     [[ "$action" == enable ]] && value=true
     exec ros2 service call /sly/control/enable std_srvs/srv/SetBool "{data: $value}"

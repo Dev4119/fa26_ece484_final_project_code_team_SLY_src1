@@ -75,9 +75,9 @@ if [[ "$*" == *'e4_check.py gpu'* ]]; then exit "${GPU_FAIL:-0}"; fi
     script = (ROOT / 'scripts/e4.sh').read_text().replace('/opt/ros/humble/setup.bash', str(ros)).replace('/usr/bin/colcon', str(bindir / 'colcon'))
     (root / 'scripts/e4.sh').write_text(script)
     env = dict(os.environ, PATH=str(bindir)+':'+os.environ['PATH'], SLY_PYTHON=str(bindir/'python-selected'), SLY_DRIVER_WS=str(driver), TEST_LOG=str(log))
-    def run(action, **extra):
+    def run(action, *options, **extra):
         log.write_text('')
-        proc = subprocess.run(['bash', str(root/'scripts/e4.sh'), action], cwd='/tmp', env=dict(env, **extra), text=True, capture_output=True)
+        proc = subprocess.run(['bash', str(root/'scripts/e4.sh'), action, *options], cwd='/tmp', env=dict(env, **extra), text=True, capture_output=True)
         return proc, log.read_text()
     return run
 
@@ -186,3 +186,34 @@ def test_drive_requests_explicit_unverified_observation_fallback(entry):
     p,calls=entry('drive')
     assert p.returncode==0
     assert 'dry_run:=false' in calls and 'unverified_observe:=true' in calls
+
+
+def test_session_cli_routes_and_rejects_unknown_permission(entry):
+    proc, calls = entry('session', '--observe', '--device', 'cpu', '--model', 'night')
+    assert proc.returncode == 0 and 'e4_session.py --observe --device cpu --model night' in calls
+    proc, calls = entry('enable', '--keyboard')
+    assert proc.returncode == 0 and 'e4_keyboard.py' in calls and 'service call' not in calls
+    proc, calls = entry('enable', '--typo')
+    assert proc.returncode != 0 and 'service call' not in calls
+
+
+def test_cuda_local_env_is_process_scoped_and_requires_matching_wheel(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    import e4_gpu_runtime as runtime
+    lib = tmp_path / 'lib'
+    lib.mkdir()
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/ros/humble/lib')
+    monkeypatch.setattr(runtime.util, 'find_spec', lambda name: SimpleNamespace(origin=str(tmp_path / '__init__.py')))
+    monkeypatch.setattr(runtime.metadata, 'version', lambda name: '1.13.1+cu117')
+    assert runtime.inference_environment(False) is None
+    with pytest.raises(RuntimeError, match='missing'):
+        runtime.inference_environment(True)
+    for soname in ('libcudnn.so.8','libcublasLt-test.so.11'):
+        (lib / soname).touch()
+    env = runtime.inference_environment(True)
+    assert env['LD_LIBRARY_PATH'] == str(lib) + ':/opt/ros/humble/lib'
+    assert os.environ['LD_LIBRARY_PATH'] == '/opt/ros/humble/lib'
+    monkeypatch.setattr(runtime.metadata, 'version', lambda name: '1.13.1+cpu')
+    with pytest.raises(RuntimeError, match='cu117'):
+        runtime.inference_environment(True)

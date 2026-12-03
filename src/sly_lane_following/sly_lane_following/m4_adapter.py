@@ -262,7 +262,8 @@ class HighbayAdapter(Adapter):
                       steering=steering, actual_speed=m.speed, travel_m=m.travel,
                       handoff=m.handoff, stop_count=m.stops, resume_count=m.resumes)
         if self.platform=='e4':
-            values.update(e4_state=self.e4_state,operator_permission=self.deadman,
+            values.update(e4_state=self.e4_state,operator_permission=self.permission_held(),
+                          operator_input=self.operator_input,keyboard_session=self.keyboard_session,
                           recording_fresh=self.now()-self.session_stamp<=.5,hardware_fault=fault)
         if self.adaptive:
             values.update(command_acceleration=m.acceleration,command_jerk=m.jerk)

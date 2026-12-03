@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """One local GEM07 field session. Start disabled, own one adapter, record from launch."""
+import argparse
 from datetime import datetime
+from uuid import uuid4
+from e4_gpu_runtime import inference_environment
 from e4_model_bundle import model_manifest
 import json
 import os
@@ -23,7 +26,8 @@ ROOT=Path(__file__).resolve().parents[1]
 CONFIG=ROOT/'src/sly_lane_following/config'
 PAC_REPORTS=['/pacmod/'+k+'_rpt' for k in ('vehicle_speed','global','steering','brake','shift')]
 PAC_CMDS=['/pacmod/'+k+'_cmd' for k in ('global','steering','accel','brake','shift')]
-SENSORS=['/oak/rgb/image_raw','/oak/rgb/camera_info','/ouster/points','/joy',*PAC_REPORTS]
+SENSORS=['/oak/rgb/image_raw','/oak/rgb/camera_info','/ouster/points',*PAC_REPORTS]
+PERMIT_TOPIC='/sly/operator/key_permission'
 TOPICS=SENSORS+['/tf','/tf_static','/sly/lane/status','/sly/lane/local_path','/sly/control/request',
                 '/sly/objects/observations','/sly/objects/raw_candidates','/sly/objects/timing','/sly/objects/model_status',
                 '/sly/control/status','/sly/session/recording',*PAC_CMDS]
@@ -57,6 +61,8 @@ def process_specs(session):
             ('ouster','/ouster/points',['ros2','launch','basic_launch','ouster_driver.launch.py']),
             ('dbw','/pacmod/global_rpt',['ros2','launch','basic_launch','dbw_only.launch.py']),
             ('joy','/joy',['ros2','run','joy','joy_node'])):
+        if name=='joy' and (session.observe or session.permit!='joy'):
+            continue
         if not session.count_publishers(topic):
             commands[name]=cmd
     device,model,stop_weights,road_weights=model_settings()
@@ -66,8 +72,12 @@ def process_specs(session):
     snapshot=session.out/'lane.yaml'
     snapshot.write_text(yaml.safe_dump(cfg,sort_keys=False))
     # Reuse the deployed model's checksum and real forward check, including CUDA libraries.
-    subprocess.run([sys.executable,str(ROOT/'scripts/e4_check.py'),'gpu' if device=='cuda' else 'cpu',model],
-                   check=True,timeout=90)
+    if session.local_cuda:
+        subprocess.run([sys.executable,__file__,'--preflight'],env=session.inference_env,
+                       check=True,timeout=180)
+    else:
+        subprocess.run([sys.executable,str(ROOT/'scripts/e4_check.py'),'gpu' if device=='cuda' else 'cpu',model],
+                       check=True,timeout=90)
     commands['vision']=module('node',use_sim_time='false',reliable_input='false',config=snapshot,
                               control_config=CONFIG/'e4_pure_pursuit.yaml',image_topic=SENSORS[0],
                               camera_info_topic=SENSORS[1])
@@ -77,8 +87,14 @@ def process_specs(session):
 
 
 class Session(Node):
-    def __init__(self,out,split_bytes=SPLIT_BYTES):
+    def __init__(self,out,split_bytes=SPLIT_BYTES,*,permit='joy',observe=False,local_cuda=False):
         super().__init__('sly_e4_session')
+        self.permit=permit
+        self.observe=observe
+        self.local_cuda=local_cuda
+        self.inference_env=inference_environment(local_cuda)
+        self.permit_id='key_'+uuid4().hex if permit=='keyboard' and not observe else ''
+        self.permit_topics=[] if observe else [PERMIT_TOPIC if permit=='keyboard' else '/joy']
         self.out=out
         self.processes={}
         self.split_bytes=split_bytes
@@ -120,7 +136,8 @@ class Session(Node):
         log=(self.out/(name+'.log')).open('w')
         self.files.append(log)
         self.processes[name]=subprocess.Popen(cmd,stdout=log,stderr=subprocess.STDOUT,
-                                               cwd=ROOT,start_new_session=True)
+                                               cwd=ROOT,start_new_session=True,
+                                               env=self.inference_env if name in ('vision','objects') else None)
         self.log_event('STARTED',name)
 
     def start(self,build_commands=process_specs):
@@ -128,11 +145,12 @@ class Session(Node):
         manifest=model_manifest(stop_weights,road_weights)
         self.expected_models=manifest['identity']
         (self.out/'model_manifest.json').write_text(json.dumps(
-            dict(device=device,lane_model=model,**manifest),indent=2)+'\n')
+            dict(device=device,lane_model=model,local_cuda=self.local_cuda,permit=self.permit,
+                 observe=self.observe,start_mode='wait_lane',**manifest),indent=2)+'\n')
         if shutil.disk_usage(self.out).free<=FREE_RESERVE_BYTES:
             raise RuntimeError('INSUFFICIENT_DISK_SPACE')
         self.launch('recorder',['ros2','bag','record','-s','sqlite3','--max-bag-size',str(self.split_bytes),
-                                '-o',str(self.bag),*TOPICS])
+                                '-o',str(self.bag),*TOPICS,*self.permit_topics])
         deadline=time.monotonic()+1.
         while time.monotonic()<deadline:
             rclpy.spin_once(self,timeout_sec=.05)
@@ -141,14 +159,19 @@ class Session(Node):
         for name,cmd in build_commands(self).items():
             self.launch(name,cmd)
         self.launch('adapter',module('m4_adapter',platform='e4',mission_profile='marked_lap',start_mode='wait_lane',
-                                     dry_run='false',hardware_config=CONFIG/'e4_gem07.yaml',diagnostics='true'))
+                                     dry_run=str(self.observe).lower(),operator_input=self.permit,
+                                     hardware_config=CONFIG/'e4_gem07.yaml',diagnostics='true',
+                                     **({'keyboard_session': self.permit_id} if self.permit_id else {})))
 
     def recording_ready(self):
         if not self.model_ready or not list(self.bag.glob('*.db3')):
             return False
         # Verify that the recorder is actually subscribed to each live control input.
+        required=SENSORS+['/sly/lane/status','/sly/control/request','/sly/objects/observations']
+        if self.permit=='joy' and not self.observe:
+            required.append('/joy')
         return all(any(e.node_name=='rosbag2_recorder' for e in self.get_subscriptions_info_by_topic(t))
-                   for t in SENSORS+['/sly/lane/status','/sly/control/request','/sly/objects/observations'])
+                   for t in required)
 
     def monitor(self):
         previous=False
@@ -171,7 +194,7 @@ class Session(Node):
                 h.stamp=self.get_clock().now().to_msg()
                 self.ready.publish(h)
                 if not previous:
-                    self.log_event('RECORDING','Sensor and perception subscriptions established. Enable is manual.')
+                    self.log_event('RECORDING','Observation only.' if self.observe else 'Sensor and perception subscriptions established. Enable is manual.')
                 previous=True
             else:
                 previous=False
@@ -204,16 +227,16 @@ class Session(Node):
             f.close()
 
 
-def main():
+def main(args):
     rclpy.init(args=[],signal_handler_options=SignalHandlerOptions.NO)
     out=Path(os.environ.get('SLY_SESSION_DIR',str(ROOT/'results/e4')))/('gem07_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     out.mkdir(parents=True)
-    session=Session(out)
+    session=Session(out,permit=args.permit,observe=args.observe,local_cuda=args.device=='cuda-local')
     def finish(signum,frame):
         session.request_stop=True
     signal.signal(signal.SIGINT,finish)
     signal.signal(signal.SIGTERM,finish)
-    print('GEM07 session',out,flush=True)
+    print('GEM07', 'observe' if args.observe else args.permit, args.start_mode,args.model,args.device,out,flush=True)
     try:
         session.start()
         session.monitor()
@@ -237,6 +260,11 @@ def preflight():
           'ultralytics',ultralytics.__version__,'device',device,flush=True)
     subprocess.run([sys.executable,str(ROOT/'scripts/e4_check.py'),'gpu' if device=='cuda' else 'cpu',model],
                    check=True,timeout=90)
+    # Blank frames may never exercise the TorchVision custom operator used on real boxes.
+    boxes=torch.tensor([[0.,0.,10.,10.],[0.,0.,10.,10.]],device=device)
+    scores=torch.tensor([1.,.5],device=device)
+    if torchvision.ops.nms(boxes,scores,.5).tolist()!=[0]:
+        raise RuntimeError('TorchVision NMS failed on '+device)
     observer=RoadUserYolo(stop_weights,road_weights,device)
     manifest=model_manifest(stop_weights,road_weights)
     frame=np.zeros((384,640,3),dtype=np.uint8)
@@ -256,8 +284,31 @@ def preflight():
     print('OBJECT_FORWARD_OK',json.dumps(manifest,sort_keys=True))
 
 
+def parse_args():
+    parser=argparse.ArgumentParser(description='GEM07 marked-lane session and model preflight.')
+    parser.add_argument('--preflight',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--observe',action='store_true',help='record and infer without actuator publishers')
+    parser.add_argument('--permit',choices=('joy','keyboard'),default='joy')
+    parser.add_argument('--start-mode',choices=('wait_lane','debug_straight'),default='wait_lane')
+    parser.add_argument('--device',choices=('cuda','cuda-local','cpu'),default=os.getenv('SLY_VISION_DEVICE','cuda'))
+    parser.add_argument('--model',choices=('v3','night'),default=os.getenv('SLY_LANE_MODEL','v3'))
+    args=parser.parse_args()
+    if args.start_mode=='debug_straight':
+        parser.error('GEM07 lacks measured heading for debug_straight. In Highbay use: bash scripts/m4_highbay.sh debug_straight results/debug_start_01')
+    if args.device not in ('cuda','cuda-local','cpu') or args.model not in ('v3','night'):
+        parser.error('Invalid inference device or lane model')
+    return args
+
+
 if __name__=='__main__':
-    if sys.argv[1:]==['--preflight']:
+    args=parse_args()
+    os.environ['SLY_VISION_DEVICE']='cuda' if args.device=='cuda-local' else args.device
+    os.environ['SLY_LANE_MODEL']=args.model
+    if args.preflight and args.device=='cuda-local':
+        # A new interpreter must see LD_LIBRARY_PATH before loading any CUDA DSO.
+        sys.exit(subprocess.run([sys.executable,__file__,'--preflight'],
+                                env=inference_environment(True)).returncode)
+    if args.preflight:
         preflight()
     else:
-        main()
+        main(args)

@@ -7,6 +7,8 @@ session watchdog, ROS services and recorder are production code.
 import json
 import math
 import os
+import pty
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -44,7 +46,9 @@ def fixture(out,fault):
     lane=pub(DiagnosticArray,'/sly/lane/status');objects=pub(DiagnosticArray,'/sly/objects/observations')
     path=pub(RosPath,'/sly/lane/local_path');req=pub(AckermannDriveStamped,'/sly/control/request')
     info=pub(CameraInfo,'/oak/rgb/camera_info');image=pub(Image,'/oak/rgb/image_raw')
-    joy=pub(Joy,'/joy');cloud_pub=pub(PointCloud2,'/ouster/points')
+    keyboard=fault in ('key_release','key_kill')
+    joy=None if keyboard or fault=='observe' else pub(Joy,'/joy')
+    cloud_pub=pub(PointCloud2,'/ouster/points')
     models=n.create_publisher(String,'/sly/objects/model_status',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
     identity=json.loads((out/'model_manifest.json').read_text())['identity']
     models.publish(String(data=json.dumps(dict(ready=True,**identity))))
@@ -100,6 +104,9 @@ def fixture(out,fault):
     last=time.monotonic()
     deadline=last+95.
     last_pub=-math.inf
+    key_pid=None
+    key_start=None
+    initial_rejected=False
     while time.monotonic()<deadline and rclpy.ok():
         rclpy.spin_once(n,timeout_sec=.003)
         now=time.monotonic()
@@ -126,7 +133,8 @@ def fixture(out,fault):
         gear=SystemRptInt();gear.header.stamp=stamp;gear.output=seen['gear'];shift_pub.publish(gear)
         # Exercise the field deadman after the scheduled traffic hold and automatic release.
         released=fault=='deadman' and elapsed>=0
-        joy.publish(Joy(header=h,buttons=[0,0,0,0,int(not released)]))
+        if joy:
+            joy.publish(Joy(header=h,buttons=[0,0,0,0,int(not released)]))
         rp=RosPath(header=Header(stamp=stamp,frame_id='sly_rear_axle_ground'))
         for x in (3.,4.,8.,10.):
             gp=PoseStamped();gp.pose.position.x=x;rp.poses.append(gp)
@@ -145,11 +153,41 @@ def fixture(out,fault):
                    range_scan_stamp_ns=str(stamp.sec*10**9+stamp.nanosec))
             box=[DiagnosticStatus(name='stop sign',values=[KeyValue(key=k,value=v) for k,v in d.items()])]
         objects.publish(DiagnosticArray(header=h,status=box))
-        if seen['allow'] and not seen['requested'] and srv.service_is_ready():
-            seen['requested']=True
-            future=srv.call_async(SetBool.Request(data=True))
-        if future and future.done() and not future.result().success:
-            seen['requested']=False;future=None
+        if keyboard and seen['allow']:
+            if not initial_rejected and srv.service_is_ready():
+                if future is None:
+                    future=srv.call_async(SetBool.Request(data=True))
+                if future.done():
+                    assert not future.result().success, 'armed without keyboard'
+                    initial_rejected=future.result().message=='KEYBOARD_PERMISSION_LOST'
+                    future=None
+            elif initial_rejected and key_pid is None:
+                key_pid,key_fd=pty.fork()
+                if not key_pid:
+                    os.execv(sys.executable,[sys.executable,str(ROOT/'scripts/e4_keyboard.py')])
+                key_start=now
+            elif key_pid and not seen['fault_at']:
+                if now-key_start>1.5:
+                    seen['requested']=True
+                    os.write(key_fd,b' ')
+            elif key_pid is not None and key_pid>0 and fault=='key_kill':
+                os.kill(key_pid,signal.SIGKILL)
+                key_pid=-1
+        elif fault=='observe' and seen['allow'] and srv.service_is_ready():
+            assert not any(n.count_publishers('/pacmod/'+k+'_cmd') for k in ('accel','brake','steering','shift','global'))
+            if future is None:
+                future=srv.call_async(SetBool.Request(data=True))
+            elif future.done() and not seen['requested']:
+                assert not future.result().success and future.result().message=='OBSERVE_ONLY_OR_COMPETING'
+                seen['requested']=True
+                seen['fault_at']=now
+                future=srv.call_async(SetBool.Request(data=False))
+        elif not keyboard and fault!='observe':
+            if seen['allow'] and not seen['requested'] and srv.service_is_ready():
+                seen['requested']=True
+                future=srv.call_async(SetBool.Request(data=True))
+            if future and future.done() and not future.result().success:
+                seen['requested']=False;future=None
         parked=not seen['enabled'] and (seen['gear']==2 or fault=='override')
         if seen['fault_at'] and elapsed>1.5 and parked and state.get('state')=='STOPPED':
             seen['handback']=True
@@ -161,7 +199,12 @@ def fixture(out,fault):
               'override':seen['final_reason']=='MANUAL_OVERRIDE' and seen['override_release'] is not None and
                           seen['post_override_commands']==0,
               'feedback':seen['final_reason'] in ('STALE_VEHICLE_SPEED','STALE_ODOMETRY')}
-    seen['passed']=bool(seen['handback'] and fault_ok[fault] and seen['pre_enable_actuator_count']==0 and seen['max_throttle']>0)
+    fault_ok['observe']=seen['max_throttle']==0 and seen['final_reason']=='OPERATOR_STOP'
+    if keyboard:
+        fault_ok[fault]=initial_rejected and seen['final_reason']=='KEYBOARD_PERMISSION_LOST'
+        if key_start:
+            os.close(key_fd)
+    seen['passed']=bool(seen['handback'] and fault_ok[fault] and seen['pre_enable_actuator_count']==0 and (fault=='observe' or seen['max_throttle']>0))
     (out/'fixture_result.json').write_text(json.dumps(seen,indent=2))
     if seen['passed']:
         # Production drivers remain alive while the supervisor captures post-fault logs.
@@ -176,7 +219,7 @@ def fixture(out,fault):
 def run(out,fault):
     out.mkdir(parents=True)
     rclpy.init()
-    s=Session(out,split_bytes=256*1024)
+    s=Session(out,split_bytes=256*1024,permit='keyboard' if fault.startswith('key_') else 'joy',observe=fault=='observe')
     try:
         s.start(lambda _:dict(mock_streams=[sys.executable,__file__,'fixture',str(out),fault]))
         for key in ('road_user_sha256','road_user_metadata_sha256','road_user_roi_sha256'):
@@ -191,8 +234,14 @@ def run(out,fault):
     bag=yaml.safe_load((out/'bag/metadata.yaml').read_text())['rosbag2_bagfile_information']
     counts={row['topic_metadata']['name']:row['message_count'] for row in bag['topics_with_message_count']}
     assert len(bag['relative_file_paths'])>1,bag
-    for t in ('/pacmod/global_rpt','/pacmod/brake_cmd','/sly/objects/observations','/sly/control/status','/oak/rgb/image_raw','/ouster/points'):
+    for t in ('/pacmod/global_rpt','/sly/objects/observations','/sly/control/status','/oak/rgb/image_raw','/ouster/points'):
         assert counts.get(t,0)>0,t
+    if fault=='observe':
+        assert not counts.get('/joy',0) and not counts.get('/pacmod/brake_cmd',0)
+    else:
+        assert counts.get('/pacmod/brake_cmd',0)>0
+    if fault.startswith('key_'):
+        assert counts.get('/joy',0)==0 and counts.get('/sly/operator/key_permission',0)>0,counts
     fixture_result=json.loads((out/'fixture_result.json').read_text())
     assert fixture_result['passed'],fixture_result
     result=dict(passed=True,domain=96,split_bytes=256*1024,fragments=len(bag['relative_file_paths']),

@@ -1,57 +1,57 @@
 # GEM07 实车操作
 
-## Milestone 4 标线起步与 STOP 停车
+## Milestone 4 · 等线起步与 STOP 停车
 
-GEM07 使用 Humble、官方驱动工作区（默认 `~/gem_ws`）和车上已有的推理环境。下面的 `session` 默认使用 GPU、ENet v3、YOLO11n 和 V4 行人／锥桶模型。权重、检测配置和 ROI 文件随普通 Git 拉取。
+以下命令在 GEM07 本机执行。首次使用，先克隆 [个人公开仓库](https://github.com/learningintheworld/fa26_ece484_final_project_code_team_SLY) 到 `~/sly_public`。
 
-**终端一 · 更新、构建并开始录包**
-
-已有个人公开仓库克隆时，在车辆静止、上一次会话已结束后执行：
+**终端一 · 更新、构建、开始录包**
 
 ```bash
-cd ~/sly_public && git pull --ff-only && bash scripts/e4.sh build && bash scripts/e4.sh session
+cd ~/sly_public && git pull --ff-only && bash scripts/e4.sh build
+bash scripts/e4.sh session --permit keyboard
 ```
 
-首次部署请改用：
+会话自动启动或复用 OAK、Ouster 和 DBW，运行车道及目标检测。键盘模式无需插手柄或启动 joy。请先退出官方手柄驾驶 demo 和旧主动适配器。
+
+**终端二 · 键盘许可与使能**
 
 ```bash
-git clone https://github.com/learningintheworld/fa26_ece484_final_project_code_team_SLY.git ~/sly_public &&
-cd ~/sly_public && bash scripts/e4.sh build && bash scripts/e4.sh session
+cd ~/sly_public && bash scripts/e4.sh enable --keyboard
 ```
 
-保持终端一打开。`session` 自动开始录包，启动或复用相机、Ouster、DBW 和手柄输入，并启动感知与控制适配器。先关闭旧的主动适配器和官方手柄驾驶 demo，确保只有一个 PACMod 命令来源。
+等终端一显示 `RECORDING`，确认车辆静止、空挡且前方净空。在终端二**长按空格**，看到使能成功后继续按住。方向和速度由 SLY 控制。操作系统须开启按键连发。单击不会使能；松手、终端退出或连发中断会撤销许可并触发停车。键盘消息超过 0.35 秒未更新，适配器也会撤销许可。这个时间是输入超时，到车身停稳还需要制动距离。松手停车后须新开会话。
 
-**终端二 · 使能**
-
-等终端一显示 `RECORDING`，确认车辆静止、处于空挡、面前有可跟踪车道且点云净空有效。持续按住手柄许可键（GEM07 配置为 `/joy.buttons[4]`），再执行：
+**停车**　松开空格。也可在另一终端主动结束本次行驶：
 
 ```bash
-cd ~/sly_public && bash scripts/e4.sh enable
+cd ~/sly_public && bash scripts/e4.sh stop
 ```
 
-服务返回 `success=True` 表示已接受本次使能。`RECORDING` 表示录包订阅已建立。车辆在 STOP 牌前的交通停车由程序控制，满足保持和通行条件后自动恢复。
+保持终端一运行至车辆停稳、回空挡并禁用。STOP 牌前的任务停车可自动恢复；实车两圈终点由操作员停车。日志和分卷录包保存在 `results/e4/gem07_*/`。键盘许可也会录入包，只在隔离的仿真通信域回放控制话题。
 
-**终端二 · 结束本次行驶**
+### 选择模式
 
-本次两圈自动计圈已在 Highbay 验证。GEM07 在现场终点由操作员发出停车请求：
+| 用途 | 在项目根目录执行 |
+|---|---|
+| 实车等线起步 | `bash scripts/e4.sh session --permit keyboard`。默认 `--start-mode wait_lane`，取得稳定路径后起步。 |
+| 使用原手柄许可 | `bash scripts/e4.sh session`，按住手柄按钮 4，在另一终端运行 `bash scripts/e4.sh enable`。 |
+| 驻车观察、录包 | `bash scripts/e4.sh session --observe --device cpu`。无需许可设备，无执行器命令发布者。Ctrl+C 结束录包。 |
+| Highbay 无标线调试起步 | 在仿真笔记本执行 `bash scripts/m4_highbay.sh debug_straight results/debug_start_01`，使用一个新的结果目录。最多试行 20 米，捕获车道后交接给 Pure Pursuit，再测试遇牌停车。 |
 
-```bash
-bash scripts/e4.sh stop
-```
+GEM07 的 PACMod 车速只用于累计里程。实车当前缺少调试直行所需的实测航向和横向位移，选择 `--start-mode debug_straight` 会在启动任何车辆节点前报错。实车使用情况与 Highbay 两圈结果分别记录。
 
-等待车辆停稳、回到空挡并禁用，让终端一自行收尾。会话日志、模型哈希和分卷录包位于 `results/e4/gem07_*/`。异常时参阅 [GEM07 排障指南](E4_AI_HANDOFF_ZH.md)。
+### CPU、夜间模型与 GPU 快速处理
 
-**部署依赖。** 在车载 Humble 的同一 Python 3.10 环境确认 `torch`、`torchvision`、`ultralytics`、`cv_bridge` 和 `pacmod2_msgs` 可导入。项目验证使用 `ultralytics 8.3.203`；车载人员按现有 Torch、TorchVision 和 CUDA 配套版本安装缺项。会话启动时会实际运行 ENet 前向并检查目标权重。下面命令可读取解释器和依赖版本。
+- 驻车检查当前版本全部模型：`bash scripts/e4.sh diagnose-session --device cpu`。夜间模型在命令末尾加 `--model night`。仅观察夜间全套感知用 `bash scripts/e4.sh session --observe --device cpu --model night`。
+- GEM07 上次可识别 RTX A4000，Torch 为 `1.13.1+cu117`，实际前向却找不到 `libcublasLt.so.12`。`nvidia-smi` 的 CUDA 13.0 表示驱动支持的版本。日志尚未确定哪个组件请求了 12 版库。
+- 停车时运行 `bash scripts/e4.sh diagnose-session --device cuda-local`。它让推理进程优先加载已安装 cu117 wheel 自带的库，验证 ENet、TorchVision NMS、两份 YOLO 和 ROI。见到 `OBJECT_FORWARD_OK` 后，用 `bash scripts/e4.sh session --permit keyboard --device cuda-local` 启动，并先观察实际处理延迟。该选项仅改变本次推理进程，不安装软件或改系统库。
+- 若仍缺库，保留预检输出，先用 CPU 观察。核对同一 Python 下的 Torch、TorchVision 和 CUDA 二进制组合；cu117 官方组合为 Torch 1.13.1 与 TorchVision 0.14.1。不要把 `.so.11` 软链接成 `.so.12`。CPU 单次前向及 GPU 预检都不能确认实车实时性。[PyTorch 版本表](https://pytorch.org/get-started/previous-versions/) · [NVIDIA 驱动说明](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
 
-```bash
-python3 -c "import torch, torchvision, ultralytics; print(torch.__version__, torchvision.__version__, ultralytics.__version__)"
-```
-
-可用 `SLY_PYTHON` 指定已有解释器；`SLY_STOP_WEIGHTS`、`SLY_ROAD_USER_WEIGHTS` 覆盖上述文件位置，后者读取同目录的同名 JSON 和该 JSON 指定的 ROI 文件。可先在驻车状态执行 `bash scripts/e4.sh diagnose-session`，实际加载 ENet 及两份 YOLO 权重并在指定设备完成前向。使用 V4 时，`ROI_FORWARD_OK` 表示预检还处理了一个测试人物框；该指令无需启动车辆节点。人员安排安装依赖时优先保留车载 Torch、TorchVision、CUDA 和 ROS 二进制库。CPU 包或 CUDA 版 TorchVision 需与当前 Torch 对应，不能直接复制笔记本虚拟环境。停车观察 CPU 路径可用 `SLY_VISION_DEVICE=cpu bash scripts/e4.sh session`。默认使用 CUDA。实车控制沿用 0.2 m/s 上限；GEM07 的制动与油门参数见 [GEM07 配置](src/sly_lane_following/config/e4_gem07.yaml)。车辆前端距基准点 1.835 m 为名义几何，牌线纵向偏置暂取 0 m。Humble mock 测试覆盖消息、状态机与录包，真实制动位置以现场测量为准。
+车载 Python 3.10 需要 `torch`、`torchvision`、`ultralytics`（项目验证版本 8.3.203）、`cv_bridge` 和 `pacmod2_msgs`。已有解释器可用 `SLY_PYTHON` 指定，官方工作区默认为 `~/gem_ws`。配置与故障定位见 [GEM07 配置](src/sly_lane_following/config/e4_gem07.yaml) 和 [排障指南](E4_AI_HANDOFF_ZH.md)。
 
 ## 旧版车道跟随与分终端调试
 
-观察模式不要求运行joy：未按手柄或缺少手柄消息仅记录为 `operator_permission`（HELD/RELEASED/INPUT_STALE），不再覆盖主要故障。`operator_permission_required: False` 表示仅观察；主动模式仍要求持续手柄许可，未提供无手柄主动驾驶模式。CAN和反馈故障检查不变。
+观察模式不要求运行joy：未按手柄或缺少手柄消息仅记录为 `operator_permission`（HELD/RELEASED/INPUT_STALE），不再覆盖主要故障。`operator_permission_required: False` 表示仅观察；本节独立的旧版 drive 入口使用持续手柄许可。Milestone 4 键盘许可由上方 session 提供。CAN和反馈故障检查不变。
 
 本版 `bash scripts/e4.sh drive` 在硬件配置未验证时进入 `UNVERIFIED_OBSERVE`：进程继续接收反馈，状态显示 `dry_run: True`，不创建执行器命令发布者，`enable` 被拒绝。中心线恢复或运行中修改YAML均不会自动转为主动模式；现场验证完成后需重新启动。原生主动入口仍默认拒绝未验证配置。
 

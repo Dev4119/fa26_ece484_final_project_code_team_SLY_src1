@@ -2,11 +2,16 @@
 # Host entry point for one isolated, fully recorded Highbay experiment.
 set -eo pipefail
 if [[ $# -lt 2 ]]; then
-  echo "Usage: bash scripts/m4_highbay.sh CASE NEW_RESULT_DIRECTORY [trial options]" >&2
+  echo "Usage: bash scripts/m4_highbay.sh CASE NEW_RESULT_DIRECTORY [trial options] (debug_straight runs the unmarked-start STOP trial)" >&2
   exit 2
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
+if [[ "$1" == debug_straight ]]; then
+  # Human-facing name for the existing unmarked-start trial with lane handoff and STOP.
+  shift
+  set -- stop "$@"
+fi
 if [[ "$1" == suite ]]; then
   if [[ $# -ne 2 ]]; then
     echo "Usage: bash scripts/m4_highbay.sh suite NEW_RESULT_DIRECTORY" >&2
