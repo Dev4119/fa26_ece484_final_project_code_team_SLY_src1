@@ -80,7 +80,7 @@ class Adapter(Node):
             if mission_adapter:
                 self.operator_input=self.declare_parameter('operator_input','joy').value
                 self.keyboard_session=self.declare_parameter('keyboard_session','').value
-            if self.operator_input not in ('keyboard','joy'):
+            if self.operator_input not in ('keyboard','joy','terminal'):
                 raise ValueError('Unknown operator input')
             if self.operator_input=='keyboard':
                 if not self.dry:
@@ -88,7 +88,7 @@ class Adapter(Node):
                         raise ValueError('Keyboard permission requires a session identifier')
                     from std_msgs.msg import Header
                     self.create_subscription(Header,'/sly/operator/key_permission',self.on_key_permission,1)
-            elif not (mission_adapter and self.dry):
+            elif self.operator_input=='joy' and not (mission_adapter and self.dry):
                 self.create_subscription(Joy,'/joy',self.on_joy,10)
             self.command_topics=['/pacmod/global_cmd','/pacmod/accel_cmd','/pacmod/brake_cmd','/pacmod/steering_cmd','/pacmod/shift_cmd']
             if not self.dry:
@@ -167,7 +167,7 @@ class Adapter(Node):
             if self.bus_fault:self.hardware_fault='PACMOD_BUS_FAULT'
             elif any(age-self.report_times.get(k,-math.inf)>.5 for k in ('global','steering','brake','gear')):self.hardware_fault='STALE_PACMOD_FEEDBACK'
             elif not self.dry and not self.permission_held():
-                self.hardware_fault=('KEYBOARD_PERMISSION_LOST' if self.operator_input=='keyboard' else 'DEADMAN_RELEASED')
+                self.hardware_fault={'keyboard':'KEYBOARD_PERMISSION_LOST','terminal':'TERMINAL_LOST','joy':'DEADMAN_RELEASED'}[self.operator_input]
         return dict(override=blocked,competing=self.competing())
     def gate_input(self):
         # Check both source timestamp and independent receipt age.

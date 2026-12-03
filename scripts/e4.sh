@@ -4,15 +4,15 @@ set -eo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-help}"
 if [[ "$action" == help ]]; then
-  echo 'Usage: bash scripts/e4.sh session|diagnose-session|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
-  echo 'session [--permit joy|keyboard] [--observe] [--start-mode wait_lane] [--device cuda|cuda-local|cpu] [--model v3|night]'
-  echo 'diagnose-session [--device cuda|cuda-local|cpu] [--model v3|night] | enable [--keyboard]'
+  echo 'Usage: bash scripts/e4.sh session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'session [--permit joy|keyboard|terminal] [--observe] [--start-mode wait_lane] [--device cuda|cuda-local|cuda-private|cpu] [--model v3|night]'
+  echo 'diagnose-session [--device cuda|cuda-local|cuda-private|cpu] [--model v3|night] | enable [--keyboard|--terminal]'
   exit 0
 fi
 shift
 case "$action" in
   session|diagnose-session) ;;
-  enable) [[ $# == 0 || ( $# == 1 && $1 == --keyboard ) ]] || { echo 'Usage: enable [--keyboard]' >&2; exit 2; } ;;
+  enable) [[ $# == 0 || ( $# == 1 && ( $1 == --keyboard || $1 == --terminal ) ) ]] || { echo 'Usage: enable [--keyboard|--terminal]' >&2; exit 2; } ;;
   *) [[ $# == 0 ]] || { echo "Unexpected arguments for $action" >&2; exit 2; } ;;
 esac
 model=v3
@@ -67,6 +67,7 @@ case "$action" in
     # Build with the vehicle system Python; the inference interpreter is explicit.
     exec /usr/bin/colcon build --base-paths src --packages-select sly_lane_following --symlink-install
     ;;
+  repair-gpu) exec bash "$root/scripts/e4_repair_gpu.sh" ;;
   diagnose-session)
     check_ros
     exec "$python_bin" "$root/scripts/e4_session.py" --preflight "$@"
@@ -118,6 +119,9 @@ case "$action" in
   enable|stop)
     if [[ "$action" == enable && "${1:-}" == --keyboard ]]; then
       exec "$python_bin" "$root/scripts/e4_keyboard.py"
+    fi
+    if [[ "$action" == enable && "${1:-}" == --terminal ]]; then
+      exec "$python_bin" -m sly_lane_following.terminal_permit
     fi
     value=false
     [[ "$action" == enable ]] && value=true

@@ -47,7 +47,8 @@ def fixture(out,fault):
     path=pub(RosPath,'/sly/lane/local_path');req=pub(AckermannDriveStamped,'/sly/control/request')
     info=pub(CameraInfo,'/oak/rgb/camera_info');image=pub(Image,'/oak/rgb/image_raw')
     keyboard=fault in ('key_release','key_kill')
-    joy=None if keyboard or fault=='observe' else pub(Joy,'/joy')
+    terminal=fault.startswith('terminal_')
+    joy=None if terminal or keyboard or fault=='observe' else pub(Joy,'/joy')
     cloud_pub=pub(PointCloud2,'/ouster/points')
     models=n.create_publisher(String,'/sly/objects/model_status',QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
     identity=json.loads((out/'model_manifest.json').read_text())['identity']
@@ -153,7 +154,25 @@ def fixture(out,fault):
                    range_scan_stamp_ns=str(stamp.sec*10**9+stamp.nanosec))
             box=[DiagnosticStatus(name='stop sign',values=[KeyValue(key=k,value=v) for k,v in d.items()])]
         objects.publish(DiagnosticArray(header=h,status=box))
-        if keyboard and seen['allow']:
+        if terminal and seen['allow'] and srv.service_is_ready():
+            if not initial_rejected:
+                if future is None:
+                    future=srv.call_async(SetBool.Request(data=True))
+                if future.done():
+                    assert not future.result().success and future.result().message=='USE_LOCAL_TERMINAL_ENABLE'
+                    initial_rejected=True
+            elif key_pid is None:
+                seen['requested']=True
+                key_pid,key_fd=pty.fork()
+                if not key_pid:
+                    os.execv(sys.executable,[sys.executable,'-m','sly_lane_following.terminal_permit'])
+            elif key_pid>0 and seen['fault_at']:
+                sig={'terminal_ctrl_c':signal.SIGINT,'terminal_kill':signal.SIGKILL,'terminal_stall':signal.SIGSTOP}[fault]
+                os.kill(key_pid,sig)
+                if sig==signal.SIGSTOP:
+                    stopped_child=key_pid
+                key_pid=-1
+        elif keyboard and seen['allow']:
             if not initial_rejected and srv.service_is_ready():
                 if future is None:
                     future=srv.call_async(SetBool.Request(data=True))
@@ -182,7 +201,7 @@ def fixture(out,fault):
                 seen['requested']=True
                 seen['fault_at']=now
                 future=srv.call_async(SetBool.Request(data=False))
-        elif not keyboard and fault!='observe':
+        elif not (keyboard or terminal) and fault!='observe':
             if seen['allow'] and not seen['requested'] and srv.service_is_ready():
                 seen['requested']=True
                 future=srv.call_async(SetBool.Request(data=True))
@@ -199,6 +218,13 @@ def fixture(out,fault):
               'override':seen['final_reason']=='MANUAL_OVERRIDE' and seen['override_release'] is not None and
                           seen['post_override_commands']==0,
               'feedback':seen['final_reason'] in ('STALE_VEHICLE_SPEED','STALE_ODOMETRY')}
+    if terminal:
+        expected='OPERATOR_STOP' if fault=='terminal_ctrl_c' else 'TERMINAL_LOST'
+        fault_ok[fault]=initial_rejected and seen['final_reason']==expected
+        if fault=='terminal_stall' and key_pid==-1:
+            os.kill(stopped_child,signal.SIGKILL)
+        if key_pid is not None:
+            os.close(key_fd)
     fault_ok['observe']=seen['max_throttle']==0 and seen['final_reason']=='OPERATOR_STOP'
     if keyboard:
         fault_ok[fault]=initial_rejected and seen['final_reason']=='KEYBOARD_PERMISSION_LOST'
@@ -219,7 +245,7 @@ def fixture(out,fault):
 def run(out,fault):
     out.mkdir(parents=True)
     rclpy.init()
-    s=Session(out,split_bytes=256*1024,permit='keyboard' if fault.startswith('key_') else 'joy',observe=fault=='observe')
+    s=Session(out,split_bytes=256*1024,permit='keyboard' if fault.startswith('key_') else ('terminal' if fault.startswith('terminal_') else 'joy'),observe=fault=='observe')
     try:
         s.start(lambda _:dict(mock_streams=[sys.executable,__file__,'fixture',str(out),fault]))
         for key in ('road_user_sha256','road_user_metadata_sha256','road_user_roi_sha256'):
@@ -240,6 +266,8 @@ def run(out,fault):
         assert not counts.get('/joy',0) and not counts.get('/pacmod/brake_cmd',0)
     else:
         assert counts.get('/pacmod/brake_cmd',0)>0
+    if fault.startswith('terminal_'):
+        assert not counts.get('/joy',0) and not counts.get('/sly/operator/key_permission',0)
     if fault.startswith('key_'):
         assert counts.get('/joy',0)==0 and counts.get('/sly/operator/key_permission',0)>0,counts
     fixture_result=json.loads((out/'fixture_result.json').read_text())

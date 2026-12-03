@@ -3,7 +3,7 @@
 import argparse
 from datetime import datetime
 from uuid import uuid4
-from e4_gpu_runtime import inference_environment
+from e4_gpu_runtime import inference_environment, private_runtime
 from e4_model_bundle import model_manifest
 import json
 import os
@@ -72,8 +72,8 @@ def process_specs(session):
     snapshot=session.out/'lane.yaml'
     snapshot.write_text(yaml.safe_dump(cfg,sort_keys=False))
     # Reuse the deployed model's checksum and real forward check, including CUDA libraries.
-    if session.local_cuda:
-        subprocess.run([sys.executable,__file__,'--preflight'],env=session.inference_env,
+    if session.local_cuda or session.private_cuda:
+        subprocess.run([session.inference_python,__file__,'--preflight'],env=session.inference_env,
                        check=True,timeout=180)
     else:
         subprocess.run([sys.executable,str(ROOT/'scripts/e4_check.py'),'gpu' if device=='cuda' else 'cpu',model],
@@ -83,18 +83,22 @@ def process_specs(session):
                               camera_info_topic=SENSORS[1])
     commands['objects']=module('m4_objects',platform='e4',device=device,weights=stop_weights,
                                road_user_weights=road_weights)
+    for name in ('vision','objects'):
+        commands[name][0]=session.inference_python
     return commands
 
 
 class Session(Node):
-    def __init__(self,out,split_bytes=SPLIT_BYTES,*,permit='joy',observe=False,local_cuda=False):
+    def __init__(self,out,split_bytes=SPLIT_BYTES,*,permit='joy',observe=False,local_cuda=False,private_cuda=False):
         super().__init__('sly_e4_session')
         self.permit=permit
         self.observe=observe
         self.local_cuda=local_cuda
-        self.inference_env=inference_environment(local_cuda)
+        self.private_cuda=private_cuda
+        self.inference_python,self.inference_env=(private_runtime() if private_cuda else
+                                                  (sys.executable,inference_environment(local_cuda)))
         self.permit_id='key_'+uuid4().hex if permit=='keyboard' and not observe else ''
-        self.permit_topics=[] if observe else [PERMIT_TOPIC if permit=='keyboard' else '/joy']
+        self.permit_topics=[] if observe or permit=='terminal' else [PERMIT_TOPIC if permit=='keyboard' else '/joy']
         self.out=out
         self.processes={}
         self.split_bytes=split_bytes
@@ -145,7 +149,7 @@ class Session(Node):
         manifest=model_manifest(stop_weights,road_weights)
         self.expected_models=manifest['identity']
         (self.out/'model_manifest.json').write_text(json.dumps(
-            dict(device=device,lane_model=model,local_cuda=self.local_cuda,permit=self.permit,
+            dict(device=device,lane_model=model,local_cuda=self.local_cuda,inference_python=self.inference_python,permit=self.permit,
                  observe=self.observe,start_mode='wait_lane',**manifest),indent=2)+'\n')
         if shutil.disk_usage(self.out).free<=FREE_RESERVE_BYTES:
             raise RuntimeError('INSUFFICIENT_DISK_SPACE')
@@ -231,7 +235,8 @@ def main(args):
     rclpy.init(args=[],signal_handler_options=SignalHandlerOptions.NO)
     out=Path(os.environ.get('SLY_SESSION_DIR',str(ROOT/'results/e4')))/('gem07_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     out.mkdir(parents=True)
-    session=Session(out,permit=args.permit,observe=args.observe,local_cuda=args.device=='cuda-local')
+    session=Session(out,permit=args.permit,observe=args.observe,local_cuda=args.device=='cuda-local',
+                    private_cuda=args.device=='cuda-private')
     def finish(signum,frame):
         session.request_stop=True
     signal.signal(signal.SIGINT,finish)
@@ -261,6 +266,18 @@ def preflight():
     subprocess.run([sys.executable,str(ROOT/'scripts/e4_check.py'),'gpu' if device=='cuda' else 'cpu',model],
                    check=True,timeout=90)
     # Blank frames may never exercise the TorchVision custom operator used on real boxes.
+    if device=='cuda' and os.getenv('SLY_PRIVATE_GPU_PREFIX'):
+        import ctypes
+        prefix=Path(os.environ['SLY_PRIVATE_GPU_PREFIX']).resolve()
+        if (torch.__version__!='2.7.1+cu128' or torchvision.__version__!='0.22.1+cu128'
+                or torch.version.cuda!='12.8' or Path(sys.prefix).resolve()!=prefix):
+            raise RuntimeError('Unexpected private CUDA interpreter or wheel versions')
+        ctypes.CDLL('libcublasLt.so.12')
+        loaded={Path(line.split(maxsplit=5)[5].strip()).resolve()
+                for line in Path('/proc/self/maps').read_text().splitlines() if '/libcublasLt.so.12' in line}
+        if not loaded or any(not lib.is_relative_to(prefix) for lib in loaded):
+            raise RuntimeError(f'cuBLASLt loaded outside the private environment: {loaded}')
+        print('Private cuBLASLt:', *loaded, flush=True)
     boxes=torch.tensor([[0.,0.,10.,10.],[0.,0.,10.,10.]],device=device)
     scores=torch.tensor([1.,.5],device=device)
     if torchvision.ops.nms(boxes,scores,.5).tolist()!=[0]:
@@ -288,22 +305,26 @@ def parse_args():
     parser=argparse.ArgumentParser(description='GEM07 marked-lane session and model preflight.')
     parser.add_argument('--preflight',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--observe',action='store_true',help='record and infer without actuator publishers')
-    parser.add_argument('--permit',choices=('joy','keyboard'),default='joy')
+    parser.add_argument('--permit',choices=('joy','keyboard','terminal'),default='joy')
     parser.add_argument('--start-mode',choices=('wait_lane','debug_straight'),default='wait_lane')
-    parser.add_argument('--device',choices=('cuda','cuda-local','cpu'),default=os.getenv('SLY_VISION_DEVICE','cuda'))
+    parser.add_argument('--device',choices=('cuda','cuda-local','cuda-private','cpu'),default=os.getenv('SLY_VISION_DEVICE','cuda'))
     parser.add_argument('--model',choices=('v3','night'),default=os.getenv('SLY_LANE_MODEL','v3'))
     args=parser.parse_args()
     if args.start_mode=='debug_straight':
         parser.error('GEM07 lacks measured heading for debug_straight. In Highbay use: bash scripts/m4_highbay.sh debug_straight results/debug_start_01')
-    if args.device not in ('cuda','cuda-local','cpu') or args.model not in ('v3','night'):
+    if args.device not in ('cuda','cuda-local','cuda-private','cpu') or args.model not in ('v3','night'):
         parser.error('Invalid inference device or lane model')
     return args
 
 
 if __name__=='__main__':
     args=parse_args()
-    os.environ['SLY_VISION_DEVICE']='cuda' if args.device=='cuda-local' else args.device
+    os.environ['SLY_VISION_DEVICE']='cpu' if args.device=='cpu' else 'cuda'
     os.environ['SLY_LANE_MODEL']=args.model
+    if args.preflight and args.device=='cuda-private':
+        python,env=private_runtime()
+        subprocess.run([python,str(ROOT/'scripts/e4_check.py'),'ros'],env=env,check=True)
+        sys.exit(subprocess.run([python,__file__,'--preflight'],env=env).returncode)
     if args.preflight and args.device=='cuda-local':
         # A new interpreter must see LD_LIBRARY_PATH before loading any CUDA DSO.
         sys.exit(subprocess.run([sys.executable,__file__,'--preflight'],

@@ -8,32 +8,33 @@
 
 ```bash
 cd ~/sly_public && git pull --ff-only && bash scripts/e4.sh build
-bash scripts/e4.sh session --permit keyboard
+bash scripts/e4.sh session --permit terminal
 ```
 
-会话自动启动或复用 OAK、Ouster 和 DBW，运行车道及目标检测。键盘模式无需插手柄或启动 joy。请先退出官方手柄驾驶 demo 和旧主动适配器。
+会话自动开始录包并运行 OAK、Ouster、DBW 和感知。先退出其他主动适配器或官方手柄驾驶 demo。
 
-**终端二 · 键盘许可与使能**
+**终端二 · 运行即请求使能，Ctrl+C 请求停车**
 
 ```bash
-cd ~/sly_public && bash scripts/e4.sh enable --keyboard
+cd ~/sly_public && bash scripts/e4.sh enable --terminal
 ```
 
-等终端一显示 `RECORDING`，确认车辆静止、空挡且前方净空。在终端二**长按空格**，看到使能成功后继续按住。方向和速度由 SLY 控制。操作系统须开启按键连发。单击不会使能；松手、终端退出或连发中断会撤销许可并触发停车。键盘消息超过 0.35 秒未更新，适配器也会撤销许可。这个时间是输入超时，到车身停稳还需要制动距离。松手停车后须新开会话。
+等终端一显示 `RECORDING`，驾驶员在驾驶位确认车辆静止、空挡、车道可见且前方净空，再执行这条命令。程序只请求一次使能，拒绝原因显示在终端二。使能成功后无需按键或手柄。要结束行驶，在**终端二**按 **Ctrl+C**。终端连接只能确认程序在运行。驾驶员须留在驾驶位，能随时踩刹车接管。
 
-**停车**　松开空格。也可在另一终端主动结束本次行驶：
+本机前台终端通过独立连接与适配器通信；终端关闭或连接停更超过 0.35 秒会触发停车。这个时间是通信超时，实际停稳还有制动距离。需在另一终端请求停车时执行：
 
 ```bash
 cd ~/sly_public && bash scripts/e4.sh stop
 ```
 
-保持终端一运行至车辆停稳、回空挡并禁用。STOP 牌前的任务停车可自动恢复；实车两圈终点由操作员停车。日志和分卷录包保存在 `results/e4/gem07_*/`。键盘许可也会录入包，只在隔离的仿真通信域回放控制话题。
+保持终端一运行至车辆停稳、回空挡并禁用。STOP 牌前的任务停车可自动恢复；实车两圈终点由操作员停车。日志和分卷录包保存在 `results/e4/gem07_*/`。终端许可状态和停车原因记录在 `/sly/control/status`。只在隔离的仿真通信域回放控制话题。
 
 ### 选择模式
 
 | 用途 | 在项目根目录执行 |
 |---|---|
-| 实车等线起步 | `bash scripts/e4.sh session --permit keyboard`。默认 `--start-mode wait_lane`，取得稳定路径后起步。 |
+| 实车等线起步 | `bash scripts/e4.sh session --permit terminal`。默认 `--start-mode wait_lane`，取得稳定路径后起步。 |
+| 长按空格许可 | `bash scripts/e4.sh session --permit keyboard`，另开本机终端运行 `bash scripts/e4.sh enable --keyboard`，松手停车。 |
 | 使用原手柄许可 | `bash scripts/e4.sh session`，按住手柄按钮 4，在另一终端运行 `bash scripts/e4.sh enable`。 |
 | 驻车观察、录包 | `bash scripts/e4.sh session --observe --device cpu`。无需许可设备，无执行器命令发布者。Ctrl+C 结束录包。 |
 | Highbay 无标线调试起步 | 在仿真笔记本执行 `bash scripts/m4_highbay.sh debug_straight results/debug_start_01`，使用一个新的结果目录。最多试行 20 米，捕获车道后交接给 Pure Pursuit，再测试遇牌停车。 |
@@ -42,10 +43,23 @@ GEM07 的 PACMod 车速只用于累计里程。实车当前缺少调试直行所
 
 ### CPU、夜间模型与 GPU 快速处理
 
-- 驻车检查当前版本全部模型：`bash scripts/e4.sh diagnose-session --device cpu`。夜间模型在命令末尾加 `--model night`。仅观察夜间全套感知用 `bash scripts/e4.sh session --observe --device cpu --model night`。
-- GEM07 上次可识别 RTX A4000，Torch 为 `1.13.1+cu117`，实际前向却找不到 `libcublasLt.so.12`。`nvidia-smi` 的 CUDA 13.0 表示驱动支持的版本。日志尚未确定哪个组件请求了 12 版库。
-- 停车时运行 `bash scripts/e4.sh diagnose-session --device cuda-local`。它让推理进程优先加载已安装 cu117 wheel 自带的库，验证 ENet、TorchVision NMS、两份 YOLO 和 ROI。见到 `OBJECT_FORWARD_OK` 后，用 `bash scripts/e4.sh session --permit keyboard --device cuda-local` 启动，并先观察实际处理延迟。该选项仅改变本次推理进程，不安装软件或改系统库。
-- 若仍缺库，保留预检输出，先用 CPU 观察。核对同一 Python 下的 Torch、TorchVision 和 CUDA 二进制组合；cu117 官方组合为 Torch 1.13.1 与 TorchVision 0.14.1。不要把 `.so.11` 软链接成 `.so.12`。CPU 单次前向及 GPU 预检都不能确认实车实时性。[PyTorch 版本表](https://pytorch.org/get-started/previous-versions/) · [NVIDIA 驱动说明](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
+先在项目根目录驻车执行 `bash scripts/e4.sh diagnose-session --device cuda-local`。看到 `OBJECT_FORWARD_OK` 就可在启动会话时加 `--device cuda-local`。
+
+**若仍报 `libcublasLt.so.12`，用普通用户执行一次：**
+
+```bash
+bash scripts/e4.sh repair-gpu
+```
+
+该命令从官方源下载 Torch 2.7.1、TorchVision 0.22.1 对应的 CUDA 12.8 wheels 和依赖，把 cuBLASLt 12、cuDNN 和 YOLO 装到用户目录下的独立环境。本次安装后约占 7 GiB；首次联网下载、解包还需临时空间，安装前可用 `df -h ~ /tmp` 查看用户目录和临时目录的可用空间。脚本同时验证 ROS 接口、v3 和 night 的 GPU 前向、NMS、两份 YOLO 和 ROI。看到 **`GEM07_GPU_READY`** 后，终端一使用：
+
+```bash
+bash scripts/e4.sh session --permit terminal --device cuda-private
+```
+
+终端二仍用 `enable --terminal`。可先用 `session --observe --device cuda-private` 检查实际帧率和延迟，夜间模型再加 `--model night`。重新检查已安装的环境用 `diagnose-session --device cuda-private`。修复日志默认在 `~/.local/share/sly-gem07/cu128-py310/repair.log`；设置了 `XDG_DATA_HOME` 或 `SLY_GPU_ENV` 时以脚本打印的路径为准。传感器与 PACMod 继续使用车载环境。
+
+上次 A4000 能被枚举，Torch 报告 cu117，但实车 GPU 前向请求了 12 版库。现有日志无法确定具体请求方。不要把 11 版库软链接为 12 版。若报驱动无法访问，用户目录的库无法修复系统驱动；保留日志交给车辆管理员。CPU 观察仍用 `bash scripts/e4.sh session --observe --device cpu --model night`。[PyTorch 官方版本组合](https://pytorch.org/get-started/previous-versions/)
 
 车载 Python 3.10 需要 `torch`、`torchvision`、`ultralytics`（项目验证版本 8.3.203）、`cv_bridge` 和 `pacmod2_msgs`。已有解释器可用 `SLY_PYTHON` 指定，官方工作区默认为 `~/gem_ws`。配置与故障定位见 [GEM07 配置](src/sly_lane_following/config/e4_gem07.yaml) 和 [排障指南](E4_AI_HANDOFF_ZH.md)。
 

@@ -72,6 +72,10 @@ class HighbayAdapter(Adapter):
         self.mission = HighbayMission(mode, budget, profile=self.profile,
                                       max_speed=1. if self.adaptive else self.cfg.get('max_speed',.2),
                                       adaptive=self.adaptive, **geometry)
+        self.terminal_link=None
+        if self.platform=='e4' and self.operator_input=='terminal' and not self.dry:
+            from .terminal_permit import TerminalLink
+            self.terminal_link=TerminalLink()
         self.source_timing={}
         self.scan_audit={}
         self.cloud_processing_ms=None
@@ -204,11 +208,28 @@ class HighbayAdapter(Adapter):
                 travel = float(np.interp(stamp,t,s))
         self.mission.objects(stamp, signs, travel)
 
+    def permission_held(self):
+        if self.operator_input=='terminal':
+            return bool(self.terminal_link and self.terminal_link.connected())
+        return super().permission_held()
+
+    def arm_from_terminal(self):
+        from std_srvs.srv import SetBool
+        res=self.handle_enable(True,SetBool.Response(),local_start=True)
+        return res.success,res.message
+
     def on_enable(self, req, res):
-        if not req.data:
+        return self.handle_enable(req.data,res)
+
+    def handle_enable(self, enable, res, *, local_start=False):
+        if not enable:
             if self.mission.state!='STOPPED':
                 self.mission.stop('OPERATOR_STOP')
             res.success, res.message = True, self.mission.reason
+        elif self.operator_input=='terminal' and not local_start:
+            res.success,res.message=False,'USE_LOCAL_TERMINAL_ENABLE'
+        elif local_start and (self.mission.lane is None or self.mission.lane.error()):
+            res.success,res.message=False,'WAIT_FOR_CURRENT_LANE'
         elif self.dry or self.competing():
             res.success, res.message = False, 'OBSERVE_ONLY_OR_COMPETING'
         elif self.platform=='e4' and (self.ever_armed or self.enabled_report or self.gear!=2):
@@ -240,6 +261,10 @@ class HighbayAdapter(Adapter):
 
     def tick(self):
         m = self.mission
+        if self.terminal_link:
+            withdrawn=self.terminal_link.poll(self.arm_from_terminal)
+            if withdrawn and m.armed:
+                m.stop(withdrawn)
         competing = self.competing()
         fault=self.physical_fault() if self.platform=='e4' else ('COMPETING_PUBLISHER' if competing else '')
         if fault and m.armed:
@@ -303,6 +328,8 @@ def main(args=None):
             node.shutdown_e4()
         elif rclpy.ok() and not node.dry and not node.competing():
             node.pubs['sim'].publish(AckermannDrive(speed=0., steering_angle=0.))
+        if node.terminal_link:
+            node.terminal_link.close()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
