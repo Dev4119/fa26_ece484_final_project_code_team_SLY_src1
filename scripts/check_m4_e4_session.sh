@@ -25,10 +25,10 @@ docker run --rm --network none -e ROS_DOMAIN_ID=96 -e ROS_LOCALHOST_ONLY=1 \
     source install/local_setup.bash
     export PYTHONPATH="$PWD/src/sly_lane_following:$PYTHONPATH"
     export SLY_DRIVER_WS=/driver SLY_TEST_FIELD_CLI=1
-    for fault in terminal_separate_recovery terminal_separate_record terminal_separate_outage terminal_separate_unknown terminal_separate_obstacle terminal_separate_compete terminal_ctrl_c terminal_kill terminal_stall observe key_release key_kill deadman override feedback; do
+    for fault in terminal_separate_recovery terminal_separate_record terminal_separate_outage terminal_separate_lane_outage terminal_separate_status_gap terminal_separate_path_gap terminal_separate_stop_gap terminal_separate_aux_gap terminal_separate_unknown terminal_separate_obstacle terminal_separate_compete terminal_ctrl_c terminal_kill terminal_stall observe key_release key_kill deadman override feedback; do
       python3 src/sly_lane_following/test/ros_m4_e4_session.py run "/out/$fault" "$fault"
     done
-    for fault in terminal_separate_recovery terminal_separate_unknown terminal_separate_outage deadman override; do
+    for fault in terminal_separate_recovery terminal_separate_reauthorize terminal_separate_pair_gap terminal_separate_range_loss terminal_separate_unknown terminal_separate_outage deadman override; do
       python3 src/sly_lane_following/test/ros_m4_e4_session.py run "/out/range_$fault" "$fault" stop-range
     done
   '

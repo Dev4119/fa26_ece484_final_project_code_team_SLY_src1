@@ -73,9 +73,10 @@ def process_specs(session):
     else:
         subprocess.run([sys.executable,str(ROOT/'scripts/e4_check.py'),'gpu' if device=='cuda' else 'cpu',model],
                        check=True,timeout=90)
-    commands['vision']=module('node',use_sim_time='false',reliable_input='false',config=snapshot,
+    commands['vision']=module('node',use_sim_time='false',reliable_input='false',process_on_pair='true',config=snapshot,
                               control_config=CONFIG/'e4_pure_pursuit.yaml',image_topic=SENSORS[0],
                               camera_info_topic=SENSORS[1],perception_only=str(getattr(session,'perception_only',False)).lower(),
+                              e4_motion_preview=str(session.observe or getattr(session,'perception_only',False) or session.diagnostics).lower(),
                               footprint_diagnostics=str(session.separate and session.diagnostics).lower())
     commands['objects']=module('m4_objects',platform='e4',device=device,weights=stop_weights,
                                road_user_weights=road_weights)
@@ -92,7 +93,7 @@ class Session(Node):
         self.lidar_mode=lidar_mode
         self.separate=separate
         self.diagnostics=diagnostics
-        watched=([*SENSORS[:3],'/sly/lane/status','/sly/objects/observations'] if perception_only else TYPES)
+        watched=([*SENSORS[:3],'/sly/lane/status','/sly/objects/stop_observations'] if perception_only else TYPES)
         self.streams=StreamMonitor(self, watched) if separate else None
         self.permit=permit
         self.observe=observe
@@ -113,6 +114,7 @@ class Session(Node):
         self.fault_at=None
         self.bag=out/'bag'
         if not perception_only:
+            self.alive = self.create_publisher(Header, '/sly/session/alive', 2) if separate else None
             self.ready=self.create_publisher(Header,'/sly/session/ready' if separate else '/sly/session/recording',2)
             self.create_subscription(DiagnosticArray,'/sly/control/status',self.on_status,10)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,reliability=ReliabilityPolicy.RELIABLE)
@@ -156,6 +158,8 @@ class Session(Node):
                 current=(self.status.get('state'),self.status.get('reason'),self.status.get('readiness_reason'))
                 if self.separate and current!=old:
                     self.log_event('TASK_STATE',dict(zip(('state','reason','readiness'),current)))
+                    if current[0] in ('WAIT_LANE_RECOVERY','CACHED_PATH') and old[0]!=current[0]:
+                        self.log_event('LANE_TIMING',self.streams.lane_timing())
                 if self.status.get('state')=='STOPPED' and self.fault_at is None:
                     self.log_event('STOPPED',self.status.get('reason'))
                     self.fault_at=time.monotonic()
@@ -241,6 +245,10 @@ class Session(Node):
                 inputs_ready=self.recording_ready()
             if self.perception_only:
                 continue
+            if self.separate and self.fault_at is None and self.model_ready:
+                alive = Header(frame_id='GEM07')
+                alive.stamp = self.get_clock().now().to_msg()
+                self.alive.publish(alive)
             if self.fault_at is None and inputs_ready:
                 h=Header(frame_id='GEM07')
                 h.stamp=self.get_clock().now().to_msg()
@@ -290,6 +298,8 @@ def main(args):
         session.request_stop=True
     signal.signal(signal.SIGINT,finish)
     signal.signal(signal.SIGTERM,finish)
+    if args.lidar_mode == 'stop-range':
+        print('Ouster 用于 STOP 测距，前方通行由驾驶员判断。', flush=True)
     print('GEM07', CONFIG/'e4_gem07.yaml', 'observe' if args.observe else args.permit, args.start_mode,args.model,args.device,'LiDAR:',args.lidar_mode,out,flush=True)
     try:
         session.start()
@@ -353,7 +363,7 @@ def preflight():
 def parse_args():
     parser=argparse.ArgumentParser(description='GEM07 marked-lane session and model preflight.')
     parser.add_argument('--perception-only',action='store_true',help=argparse.SUPPRESS)
-    parser.add_argument('--lidar-mode', choices=('clearance','stop-range'), default='clearance',
+    parser.add_argument('--lidar-mode', choices=('clearance','stop-range'), default='stop-range',
                         help='stop-range uses LiDAR for STOP ranging only on a supervised marked course')
     parser.add_argument('--stack',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--diagnostics',action='store_true',help='log scan timing and lane-footprint diagnostics')

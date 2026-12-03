@@ -56,6 +56,12 @@ class LaneNode(Node):
         self.metric_control = control_cfg.get("controller") == "pure_pursuit"
         self.servo = (VisualPurePursuit(control_cfg) if self.metric_control else ImageServo(control_cfg)) if control_file else None
         self.declare_parameter("footprint_diagnostics", False)
+        self.shadow = None
+        if self.declare_parameter('e4_motion_preview', False).value:
+            from .e4_continuation import MeasuredPath, subscribe
+            self.shadow = MeasuredPath(control_cfg)
+            subscribe(self,self.shadow)
+            self.preview_pub = self.create_publisher(DiagnosticArray, '/sly/lane/cache_preview', 5)
         self.last_footprint = None
         self.footprint_pub = None
         if self.get_parameter("footprint_diagnostics").value:
@@ -94,7 +100,11 @@ class LaneNode(Node):
         self.last_reason = None
         self.timeout_sent = False
         reliability = ReliabilityPolicy.RELIABLE if self.get_parameter("reliable_input").value else ReliabilityPolicy.BEST_EFFORT
-        qos = QoSProfile(depth=5, reliability=reliability, durability=DurabilityPolicy.VOLATILE)
+        # The live e4 stack can process an exact RGB/CameraInfo pair immediately.
+        # The existing timer still checks missing partners and input freshness.
+        on_pair = self.declare_parameter("process_on_pair", False).value
+        self.pair_wakeup = self.create_guard_condition(self.tick) if on_pair else None
+        qos = QoSProfile(depth=2 if on_pair else 5, reliability=reliability, durability=DurabilityPolicy.VOLATILE)
         self.debug_pub = self.create_publisher(Image, "/sly/lane/debug_image", 2)
         self.status_pub = self.create_publisher(DiagnosticArray, "/sly/lane/status", 5)
         self.path_pub = self.create_publisher(Path, "/sly/lane/local_path", 5)
@@ -149,10 +159,14 @@ class LaneNode(Node):
         self.last_received = now
         self.timeout_sent = False
         self.cache(self.images, msg)
+        if self.pair_wakeup and stamp in self.infos:
+            self.pair_wakeup.trigger()
 
     def on_info(self, msg):
         self.check_clock()
         self.cache(self.infos, msg)
+        if self.pair_wakeup and stamp_ns(msg.header) in self.images:
+            self.pair_wakeup.trigger()
 
     def tick(self):
         now = self.check_clock()
@@ -242,6 +256,29 @@ class LaneNode(Node):
                 if control.get('observation_mode')=='predicted_cached_path' and control.get('valid'):
                     control['speed']=min(control['speed'],.1)
                     control['reason']='PURE_PURSUIT_CACHED_PATH'
+                if self.shadow:
+                    from .finite_path import FinitePathCache
+                    data = {}
+                    if control.get('valid') and control.get('observation_mode') != 'predicted_cached_path':
+                        self.shadow.observe(stamp*1e-9, control['metric_path'], getattr(self.servo.corridor,'epoch',0))
+                        why = 'MEASURED_PATH'
+                    elif control.get('reason') in FinitePathCache.SUPPORT_FAILURES:
+                        try:
+                            preview = self.shadow.predict(stamp*1e-9)
+                            data = {k:preview[k] for k in ('metric_path','target_rear_m','cache_age_s','cache_travel_m','steering_angle','motion_bound_verified')}
+                            data['original_metric_path'] = self.shadow.reference[1].tolist()
+                            data['rear_axle_motion_xy_yaw'] = preview['cache_pose']
+                            if self.shadow.imu_observation:
+                                data['imu_stamp_frame_yaw_rate'] = self.shadow.imu_observation
+                            why = 'OBSERVATION_ONLY'
+                        except ValueError as error:
+                            why = str(error)
+                    else:
+                        self.shadow.reference = None
+                        why = control.get('reason','CONFLICT')
+                    row = DiagnosticStatus(name='sly/lane/cache_preview',message=why)
+                    row.values = [KeyValue(key=k,value=json.dumps(v)) for k,v in data.items()]
+                    self.preview_pub.publish(DiagnosticArray(header=image.header,status=[row]))
                 result.update({k:control[k] for k in ("metric_valid","metric_reason","metric_path") if k in control})
                 if self.metric_control:
                     cv2.rectangle(debug,(0,29),(debug.shape[1],57),(0,0,0),-1)
@@ -276,10 +313,12 @@ class LaneNode(Node):
             self.failure("PROCESSING_ERROR", image.header, detail=str(exc))
 
     def failure(self, reason, header=None, image=None, detail=""):
-        # Input/calibration faults break temporal evidence; a future valid
-        # observation must initialize its corridor from fresh measurements.
-        self.detector = LaneDetector(self.config)
-        if self.servo:self.servo.reset()
+        from .m4_mission import LANE_INPUT_DELAYS
+        # A delayed or missing pair cannot refresh geometry. Preserve the last
+        # measured identity; actual calibration and clock failures still reset it.
+        if reason not in LANE_INPUT_DELAYS:
+            self.detector = LaneDetector(self.config)
+            if self.servo:self.servo.reset()
         header = header if header is not None else Header(stamp=self.get_clock().now().to_msg())
         result = {"vision_valid": False, "reason": reason, "confidence": 0.0, "selected": [], "detail": detail}
         debug = None

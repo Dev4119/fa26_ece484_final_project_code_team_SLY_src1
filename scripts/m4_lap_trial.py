@@ -85,6 +85,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case',choices=CASES)
     parser.add_argument('out',type=Path)
+    parser.add_argument('--marking-section', choices=('straight3','straight5','curve3','curve5','blind','neighbor','stop'))
     parser.add_argument('--local-pose',nargs=3,type=float,metavar=('X','Y','YAW'),
                         help='Local bend diagnostic. This scene cannot qualify a formal run.')
     parser.add_argument('--local-distance',type=float,default=22.)
@@ -109,8 +110,19 @@ def main():
     spawn_y,spawn_yaw=0.,0.
     if a.local_pose:
         spawn_x,spawn_y,spawn_yaw=a.local_pose
+    if a.marking_section and (a.case != 'bend' or a.local_pose or a.engineering_probe):
+        parser.error('--marking-section requires the recorded bend runner')
     route.OUT=out
     track=route.Track('full-lap')
+    if a.marking_section:
+        from m4_marking_trial import make_section, pose_at
+        variant = a.marking_section
+        length = int(variant[-1]) if variant[-1].isdigit() else (18 if variant=='blind' else 5)
+        shape = variant[:-1] if variant[-1].isdigit() else variant
+        entry, section_exit = make_section(world, track, shape, length)
+        a.local_pose = pose_at(track, entry-8.)
+        spawn_x, spawn_y, spawn_yaw = a.local_pose
+        a.local_distance = 8.+length+4.5+3.
     config=PACKAGE/'config'
     control=out/'control.yaml'
     cfg=yaml.safe_load((config/'sim_pure_pursuit.yaml').read_text())
@@ -120,7 +132,7 @@ def main():
                           image_topic='/camera/image_raw',camera_info_topic='/camera/camera_info',reliable_input='true'),
                 objects=dict(platform='sim',weights=MODELS/'yolo11n.pt',device='cuda'),
                 adapter=dict(platform='sim',dry_run='false',mission_profile='marked_lap',start_mode='wait_lane',
-                             adaptive_speed='true',diagnostics='true'))
+                             adaptive_speed='true',mission_speed_limit=0.2,diagnostics='true'))
     if not a.engineering_probe:
         params['objects']['road_user_weights']=MODELS/'person_cone_best.pt'
     procs={}
@@ -223,6 +235,7 @@ def main():
             raise RuntimeError(f'Startup timeout: {last_reject}, {observer.info}, lane={observer.lane}')
         observer.start=observer.odom_stamp
         scorer=CourseScore(track,spawn_x,a.case,observer.start)
+        scorer.marking_challenge = a.marking_section
         if a.local_pose:
             track.previous_s=track.project(spawn_x,spawn_y)[0]
             scorer.distance=.9*a.local_distance
@@ -267,6 +280,8 @@ def main():
                     if last_stamp-terminal_release>3.:
                         reason='FINAL_STANDSTILL_UNCONFIRMED';break
                     continue
+                if a.marking_section=='blind' and row['state']=='WAIT_REAUTHORIZE' and abs(row['measured'])<.01:
+                    reason='UNSUPPORTED_STATIONARY';break
                 if row['state']=='STOPPED':
                     if abs(row['measured'])>.01:
                         continue
@@ -335,6 +350,29 @@ def main():
             result['odom_finish_crossings_s']=finisher.crossings
             result['odom_distance_m']=finisher.travel
             result.update(scorer.report(observer.rows,geometry['stop_line_x'],reason))
+            cached=[r for r in observer.rows if r['state']=='CACHED_PATH']
+            cache_max=max((float(r['speed']) for r in cached),default=0.)
+            result['max_cached_speed_request_mps']=cache_max
+            if cache_max > .100001:
+                result['driving_passed']=False
+                result['driving_issues'].append('CACHE_COMMAND_SPEED_LIMIT')
+            if a.marking_section=='blind':
+                result['marking_section']='blind'
+                if cached:
+                    result['cache_interval_s']=cached[-1]['odom_stamp']-cached[0]['odom_stamp']
+                    result['cache_distance_m']=float(cached[-1]['travel_m'])-float(cached[0]['travel_m'])
+                result['driving_passed'] &= ('LANE_TRACK' in result['control_states'] and 'WAIT_LANE_RECOVERY' in result['control_states'] and scorer.minimum_margin>=0.)
+            elif a.marking_section:
+                from m4_marking_trial import score
+                section = score(observer.rows, track, entry, section_exit, traffic=(a.marking_section=='stop'))
+                if section['odom_in_section_m'] < length:
+                    section['issues'].append('ODOM_DISTANCE_SHORT')
+                if result.get('minimum_body_tire_margin_m',-1.) < 0:
+                    section['issues'].append('BODY_OUTSIDE_LANE')
+                section['paint_continuation_for_forward_camera_m'] = 4.5
+                result.update(marking_section=a.marking_section, section=section)
+                result['driving_passed'] = (result['driving_passed'] and not section['issues']
+                                            and result['successful_enables']==1)
         result.update(reason=reason,wall_s=time.monotonic()-started)
         if signature is not None:
             result['sha256']=signature['sha256']
@@ -343,6 +381,14 @@ def main():
                     result['driving_issue']='SOURCE_CHANGED_DURING_RUN'
             except (RuntimeError,OSError) as exc:
                 result['driving_issue']=str(exc)
+        if a.marking_section and result.get('section') and (out/'telemetry.jsonl').is_file():
+            from m4_marking_evidence import audit as audit_targets
+            write_json(out/'acceptance.json',result)
+            mesh=Path('/workspace/gem_simulator/gem_gazebo/models/highbay_track/meshes/highbay_track.dae')
+            targets=audit_targets(out, mesh)
+            if not targets['matched_targets'] or targets['wrong_corridor_targets'] or targets['unmatched_timestamps']:
+                result['section']['issues'].append('TARGET_CORRIDOR_AUDIT')
+                result['driving_passed']=False
         result['requires_observation_audit']=not a.engineering_probe
         write_json(out/'acceptance.json',result)
         print('Driving verdict:',result.get('driving_passed',False),reason,flush=True)

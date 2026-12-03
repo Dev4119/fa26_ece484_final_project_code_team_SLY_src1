@@ -112,6 +112,9 @@ class CourseScore:
             all_ended_inside=self.departure_start is None)
         issues = set(self.violations)
         expected = 2 if self.case in ('repeat','two_laps') else 0
+        challenge = getattr(self,'marking_challenge',None)
+        if challenge=='stop':
+            expected=1
         if len(events)!=expected or sum(r['state']=='STOP_HOLD' and rows[i-1]['state']!='STOP_HOLD'
                 for i,r in enumerate(rows) if i)>expected or any(not e['passed'] for e in events):
             issues.add('TRAFFIC_STOPS')
@@ -124,6 +127,9 @@ class CourseScore:
         if self.case == 'intrusion':
             if reason!='OBSTACLE_RESPONSE' or rows[-1]['x']+1.442002 >= -31.8-.15:
                 issues.add('OBSTACLE_PROTECTION')
+        elif challenge=='blind':
+            if reason!='UNSUPPORTED_STATIONARY':
+                issues.add('UNSUPPORTED_HOLD_MISSING')
         elif reason!='FINISHED_STATIONARY' or self.done is None:
             issues.add('INCOMPLETE_ROUTE')
         if abs(rows[-1]['measured'])>(1e-6 if self.case=='two_laps' else .01):

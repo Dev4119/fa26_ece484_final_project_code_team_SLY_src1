@@ -44,6 +44,8 @@ def fixture(out,fault,lidar_mode='clearance'):
     def pub(message,topic):
         return n.create_publisher(message,topic,10)
     lane=pub(DiagnosticArray,'/sly/lane/status');objects=pub(DiagnosticArray,'/sly/objects/observations')
+    stops=pub(DiagnosticArray,'/sly/objects/stop_observations')
+    branch=pub(DiagnosticArray,'/sly/objects/branch_status')
     path=pub(RosPath,'/sly/lane/local_path');req=pub(AckermannDriveStamped,'/sly/control/request')
     note=pub(String,'/sly/test/operator_note') if fault=='terminal_separate_record' else None
     info=pub(CameraInfo,'/oak/rgb/camera_info');image=pub(Image,'/oak/rgb/image_raw')
@@ -60,7 +62,13 @@ def fixture(out,fault,lidar_mode='clearance'):
               allow=False,first_hold=None,resumed=None,actual_v=0.,travel=0.,max_throttle=0.,
               pre_enable_actuator_count=0,cmd_hold_brake=False,hold_s=None,holds=[],fault_at=None,override_release=None,
               post_override_commands=0,post_compete_commands=0,completed_after_fault=False)
+    gap_cases = {'terminal_separate_recovery','terminal_separate_pair_gap','terminal_separate_lane_outage','terminal_separate_path_gap',
+                 'terminal_separate_status_gap','terminal_separate_stop_gap','terminal_separate_aux_gap'}
+    renew_cases = {'terminal_separate_reauthorize','terminal_separate_new_epoch'}
+    extra_cases = renew_cases | {'terminal_separate_range_loss'}
+    permit_count=0
     statuses=[]
+    aux_health=[]
     state={}
     global_pub=pub(GlobalRpt,'/pacmod/global_rpt');speed_pub=pub(VehicleSpeedRpt,'/pacmod/vehicle_speed_rpt')
     steer_pub=pub(SystemRptFloat,'/pacmod/steering_rpt');brake_pub=pub(SystemRptFloat,'/pacmod/brake_rpt')
@@ -71,6 +79,8 @@ def fixture(out,fault,lidar_mode='clearance'):
         state.update({v.key:v.value for v in m.status[0].values})
         now=time.monotonic()
         s=state['state']
+        if s=='LANE_TRACK' and state.get('road_users_health') and (not aux_health or state['road_users_health']!=aux_health[-1]):
+            aux_health.append(state['road_users_health'])
         if statuses and s==statuses[-1]:
             return
         statuses.append(s)
@@ -164,18 +174,29 @@ def fixture(out,fault,lidar_mode='clearance'):
         rp=RosPath(header=Header(stamp=stamp,frame_id='sly_rear_axle_ground'))
         for x in (3.,4.,8.,10.):
             gp=PoseStamped();gp.pose.position.x=x;rp.poses.append(gp)
-        lost=fault=='terminal_separate_recovery' and 0<=elapsed<.65
+        lost=((fault in ('terminal_separate_recovery','terminal_separate_pair_gap') and 0<=elapsed<.85) or
+              (fault=='terminal_separate_reauthorize' and 0<=elapsed<21.) or
+              (fault=='terminal_separate_new_epoch' and 0<=elapsed<1.))
         if lost:
             rp.poses.clear()
-        path.publish(rp)
+        if fault != 'terminal_separate_path_gap' or not 0<=elapsed<.85:
+            path.publish(rp)
         v=DiagnosticStatus(name='sly/lane/vision',message='VISION_VALID_PIXELS_ONLY',
-                           values=[KeyValue(key='observation_mode',value='invalid' if lost else 'dual'),KeyValue(key='corridor_epoch',value='1')])
+                           values=[KeyValue(key='observation_mode',value='invalid' if lost else 'dual'),KeyValue(key='corridor_epoch',value='2' if fault=='terminal_separate_new_epoch' and elapsed>=1. else '1')])
         metric=DiagnosticStatus(name='sly/lane/metric_path',message='MODEL_GROUND_PROJECTION')
         if lost:
             v.message='NO_SUPPORTED_EGO_PAIR'
             metric.message='NO_RELIABLE_SINGLE_BOUNDARY'
-        lane.publish(DiagnosticArray(header=h,status=[v,metric]))
-        cmd=AckermannDriveStamped(header=h);cmd.drive.speed=0. if lost else .2;cmd.drive.steering_angle=0. if lost else .04;req.publish(cmd)
+        if lost and fault=='terminal_separate_pair_gap':
+            v.message='CAMERA_INFO_MISSING'
+            metric.message='VISION_INVALID'
+        if fault != 'terminal_separate_status_gap' or not 0<=elapsed<.85:
+            lane.publish(DiagnosticArray(header=h,status=[v,metric]))
+        cmd=AckermannDriveStamped(header=h);cmd.drive.speed=0. if lost else .2;cmd.drive.steering_angle=0. if lost else .04
+        # Keep images, status, path and vehicle feedback live; expire only the
+        # matched lane triplet after the first movement of the isolated mock.
+        if fault != 'terminal_separate_lane_outage' or not 0<=elapsed<.85:
+            req.publish(cmd)
         box=[]
         # A measured-speed arc coordinate wraps around the mock's short test circuit.
         # Same portable face re-enters view on lap two; no lap index is sent to the adapter.
@@ -184,7 +205,16 @@ def fixture(out,fault,lidar_mode='clearance'):
             d=dict(valid='true',forward_m=str(3.5-progress),lateral_m='-2.05',
                    range_scan_stamp_ns=str(stamp.sec*10**9+stamp.nanosec))
             box=[DiagnosticStatus(name='stop sign',values=[KeyValue(key=k,value=v) for k,v in d.items()])]
-        objects.publish(DiagnosticArray(header=h,status=box))
+        if fault=='terminal_separate_range_loss' and 0<=elapsed<2.:
+            data={'xyxy':'[32,24,56,55]', 'box_height_fraction':'0.3','face_red_fraction':'0.6',
+                  'valid':'false' if elapsed<1.2 else 'true','forward_m':'5','lateral_m':'2',
+                  'range_scan_stamp_ns':str(stamp.sec*10**9+stamp.nanosec)}
+            box=[DiagnosticStatus(name='stop sign',values=[KeyValue(key=k,value=v) for k,v in data.items()])]
+        if fault != 'terminal_separate_aux_gap' or not 0<=elapsed<.85:
+            objects.publish(DiagnosticArray(header=h,status=box))
+            branch.publish(DiagnosticArray(header=h,status=[DiagnosticStatus(name='road_users',message='OK')]))
+        if fault != 'terminal_separate_stop_gap' or not 0<=elapsed<.85:
+            stops.publish(DiagnosticArray(header=h,status=box))
         if fault=='terminal_separate_record' and seen['actual_v']>.05:
             # Start after movement, let each recorder finalize and restart while driving.
             if devices is None:
@@ -226,16 +256,24 @@ def fixture(out,fault,lidar_mode='clearance'):
                 if future.done():
                     assert not future.result().success and future.result().message=='USE_LOCAL_TERMINAL_ENABLE'
                     initial_rejected=True
-            elif key_pid is None:
+            elif (fault in renew_cases and permit_count==1 and key_pid and key_pid>0
+                  and 'WAIT_REAUTHORIZE' in statuses and state.get('readiness_reason')=='AWAIT_OPERATOR'):
+                if os.waitpid(key_pid,os.WNOHANG)[0]:
+                    os.close(key_fd)
+                    key_pid=None
+            elif key_pid is None and (not separate or state.get('readiness_reason') == 'AWAIT_OPERATOR'):
                 seen['requested']=True
+                permit_count+=1
                 key_pid,key_fd=pty.fork()
                 if not key_pid:
                     if separate and os.environ.get('SLY_TEST_FIELD_CLI')=='1':
                         os.execvp('bash',['bash',str(ROOT/'scripts/e4.sh'),'enable','--terminal'])
                     os.execv(sys.executable,[sys.executable,'-m','sly_lane_following.terminal_permit'])
-            elif key_pid>0 and seen['fault_at'] and (not separate or (fault=='terminal_separate_record' and len(records)==4)
-                    or (fault=='terminal_separate_recovery' and elapsed>1.4 and seen['actual_v']>.05)):
-                sig={'terminal_separate_recovery':signal.SIGINT,'terminal_separate_record':signal.SIGINT,'terminal_ctrl_c':signal.SIGINT,'terminal_kill':signal.SIGKILL,'terminal_stall':signal.SIGSTOP}[fault]
+            elif key_pid is not None and key_pid>0 and seen['fault_at'] and (not separate or (fault=='terminal_separate_record' and len(records)==4)
+                    or (fault in gap_cases and elapsed>1.4 and seen['actual_v']>.05)
+                    or (fault in extra_cases and elapsed>2.5 and seen['actual_v']>.05
+                        and (fault not in renew_cases or permit_count==2))):
+                sig={**dict.fromkeys(gap_cases|extra_cases,signal.SIGINT),'terminal_separate_record':signal.SIGINT,'terminal_ctrl_c':signal.SIGINT,'terminal_kill':signal.SIGKILL,'terminal_stall':signal.SIGSTOP}[fault]
                 os.kill(key_pid,sig)
                 if sig==signal.SIGSTOP:
                     stopped_child=key_pid
@@ -296,6 +334,7 @@ def fixture(out,fault,lidar_mode='clearance'):
         expected='OPERATOR_STOP' if fault=='terminal_ctrl_c' else 'TERMINAL_LOST'
         expected={'terminal_separate_recovery':'OPERATOR_STOP','terminal_separate_record': 'OPERATOR_STOP',
                   'terminal_separate_compete':'COMPETING_PUBLISHER',
+                  **dict.fromkeys(gap_cases|extra_cases,'OPERATOR_STOP'),
                   'terminal_separate_obstacle':'OBSTACLE_IN_STOPPING_SPACE',
                   'terminal_separate_unknown':'UNCONFIRMED_FORWARD_SPACE'}.get(fault,expected)
         if lidar_mode=='stop-range' and fault=='terminal_separate_unknown':
@@ -303,8 +342,17 @@ def fixture(out,fault,lidar_mode='clearance'):
         if fault=='terminal_separate_outage':
             expected=seen['final_reason'] if seen['final_reason'] in ('STALE_SCAN','SESSION_INPUTS_UNAVAILABLE') else 'STALE_SCAN'
         fault_ok[fault]=initial_rejected and seen['final_reason']==expected and seen['post_compete_commands']==0
-        if fault=='terminal_separate_recovery':
+        if fault=='terminal_separate_stop_gap':
+            fault_ok[fault] &= 'WAIT_STOP_DETECTOR' in statuses and 'LANE_TRACK' in statuses[statuses.index('WAIT_STOP_DETECTOR')+1:]
+        if fault in gap_cases-{'terminal_separate_aux_gap','terminal_separate_stop_gap'}:
             fault_ok[fault] &= ('WAIT_LANE_RECOVERY' in statuses and 'LANE_TRACK' in statuses[statuses.index('WAIT_LANE_RECOVERY')+1:])
+        if fault in extra_cases:
+            key='WAIT_REAUTHORIZE' if fault in renew_cases else 'WAIT_STOP_RANGE'
+            fault_ok[fault] &= (key in statuses and 'LANE_TRACK' in statuses[statuses.index(key)+1:]
+                               and permit_count==(2 if fault in renew_cases else 1))
+        if fault=='terminal_separate_aux_gap':
+            seen['aux_health']=aux_health
+            fault_ok[fault] &= 'WAIT_LANE_RECOVERY' not in statuses and aux_health==['OK','STALE_AUX_DETECTION','OK']
         if fault=='terminal_stall' and key_pid==-1:
             os.kill(stopped_child,signal.SIGKILL)
         if key_pid is not None:

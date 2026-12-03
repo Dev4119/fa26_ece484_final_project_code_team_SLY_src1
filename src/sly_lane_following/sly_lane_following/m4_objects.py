@@ -48,6 +48,10 @@ class ObjectObserver(Node):
         self.bridge = CvBridge()
         self.tracks = self.create_publisher(DiagnosticArray, '/sly/objects/observations', 5)
         self.debug = self.create_publisher(Image, '/sly/objects/debug_image', 2)
+        self.stop_observations = self.create_publisher(DiagnosticArray, '/sly/objects/stop_observations', 5)
+        self.branch_status = self.create_publisher(DiagnosticArray, '/sly/objects/branch_status', 5)
+        self.aux_job = None
+        self.aux_condition = threading.Condition()
         self.clouds = deque(maxlen=8)
         self.infos = deque(maxlen=12)
         self.pending = None
@@ -60,6 +64,10 @@ class ObjectObserver(Node):
         self.create_subscription(PointCloud2,points,lambda m:self.clouds.append(m),input_qos)
         self.create_subscription(Image,image,self.on_image,input_qos)
         self.worker = threading.Thread(target=self.work, daemon=True)
+        self.aux_worker = None
+        if self.platform == 'e4' and self.road_weights:
+            self.aux_worker = threading.Thread(target=self.road_work, daemon=True)
+            self.aux_worker.start()
         self.worker.start()
 
     def on_image(self, msg):
@@ -93,18 +101,54 @@ class ObjectObserver(Node):
             try:
                 self.process(msg,cam,cloud,receipt)
             except Exception as exc:
-                # Missing heartbeats make the downstream observer watchdog expire.
+                self.branch(msg, 'stop_detector', str(exc))
                 self.get_logger().error(f'Object observation failed: {exc}',throttle_duration_sec=2.)
+
+    def branch(self, msg, name, reason='OK'):
+        row = DiagnosticStatus(name=name, message=reason,
+                               level=DiagnosticStatus.OK if reason=='OK' else DiagnosticStatus.WARN)
+        self.branch_status.publish(DiagnosticArray(header=msg.header, status=[row]))
+
+    def road_work(self):
+        while True:
+            with self.aux_condition:
+                self.aux_condition.wait_for(lambda: self.aux_job is not None or self.closed)
+                if self.closed:
+                    return
+                job, self.aux_job = self.aux_job, None
+            msg, bgr, original, stop_rows, canvas, receipt, begin = job
+            try:
+                detections, raw = self.detector.road_detections(bgr, original)
+                self.publish_raw(msg, raw)
+                self.publish_results(msg, bgr, [d for d in detections if d['class_name'] != 'stop sign'],
+                                     None, None, receipt, begin, stop_rows, canvas)
+                self.branch(msg, 'road_users')
+            except Exception as exc:
+                self.branch(msg, 'road_users', str(exc))
+                self.get_logger().warning(f'Road-user branch delayed: {exc}', throttle_duration_sec=2.)
 
     def process(self, msg, cam, cloud, receipt):
         begin = time.monotonic()
         ts = stamp_ns(msg)
         bgr = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
+        canvas = bgr.copy() if self.debug.get_subscription_count() else None
+        if self.aux_worker:
+            original = self.detector.stop.detect(bgr)
+            stops = [d for d in original if d['class_name']=='stop sign']
+            rows = self.publish_results(msg, bgr, stops, cam, cloud, receipt, begin, [], canvas, stop_only=True)
+            with self.aux_condition:
+                self.aux_job = (msg, bgr, original, rows, canvas, receipt, begin)
+                self.aux_condition.notify()
+            return
         if self.road_weights:
             detections, raw = self.detector.detect_with_candidates(bgr)
         else:
             detections = self.detector.detect(bgr)
             raw = [dict(d,source="coco_yolo11n") for d in detections]
+        self.publish_raw(msg, raw)
+        self.publish_results(msg, bgr, detections, cam, cloud, receipt, begin, [], canvas)
+
+    def publish_raw(self, msg, raw):
         if self.candidates.get_subscription_count():
             candidates = DiagnosticArray(header=msg.header)
             for d in raw:
@@ -113,7 +157,9 @@ class ObjectObserver(Node):
                 entry.values.append(KeyValue(key='source',value=d['source']))
                 candidates.status.append(entry)
             self.candidates.publish(candidates)
-        array = DiagnosticArray(header=msg.header)
+    def publish_results(self, msg, bgr, detections, cam, cloud, receipt, begin, initial, canvas, stop_only=False):
+        ts = stamp_ns(msg)
+        array = DiagnosticArray(header=msg.header, status=list(initial))
         projected = None
         problem = 'NO_CLOUD'
         if any(d['class_name']=='stop sign' for d in detections) and cloud is not None:
@@ -124,7 +170,6 @@ class ObjectObserver(Node):
                     problem=str(exc)
             else:
                 problem='CLOUD_STALE'
-        canvas = bgr.copy() if self.debug.get_subscription_count() else None
         for det in detections:
             name = det['class_name']
             result = dict(valid=False,reason=problem if name=='stop sign' else 'DETECTION_ONLY')
@@ -151,6 +196,12 @@ class ObjectObserver(Node):
                 if result['valid']:
                     label += f"  {result['forward_m']:.2f} m"
                 cv2.putText(canvas,label,(max(0,x-30),max(16,y-5)),0,.5,(0,225,255),1)
+        if stop_only or not self.aux_worker:
+            stops = [s for s in array.status if s.name=='stop sign']
+            self.stop_observations.publish(DiagnosticArray(header=msg.header, status=stops))
+            self.branch(msg, 'stop_detector')
+            if stop_only:
+                return stops
         self.tracks.publish(array)
         if self.timing.get_subscription_count():
             end = time.monotonic()
@@ -170,7 +221,11 @@ class ObjectObserver(Node):
         with self.busy:
             self.closed=True
             self.busy.notify()
+        with self.aux_condition:
+            self.aux_condition.notify_all()
         self.worker.join()
+        if self.aux_worker:
+            self.aux_worker.join()
 
 
 def main():

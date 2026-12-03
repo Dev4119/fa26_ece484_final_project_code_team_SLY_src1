@@ -217,7 +217,9 @@ class RoadUserYolo:
                 raise ValueError("Invalid per-class detection thresholds")
 
     def detect_with_candidates(self, bgr):
-        original = self.stop.detect(bgr)
+        return self.road_detections(bgr, self.stop.detect(bgr))
+
+    def road_detections(self, bgr, original):
         processed = road_user_image(bgr)
         size = self.dark_imgsz if processed is not bgr else self.imgsz
         result = self.model.predict(processed, imgsz=size, conf=.05, iou=.7,

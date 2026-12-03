@@ -9,7 +9,7 @@
 | 1 设备 | `bash scripts/e4.sh devices` | OAK、Ouster 和 PACMod 各话题的频率与消息年龄。已有发布者会显示 `REUSE`。可用 `devices camera ouster` 只启动指定驱动。 |
 | 2 感知与任务 | `bash scripts/e4.sh stack --model v3 --device cuda-private` | 显示配置、模型、设备、当前任务和首个未就绪原因。默认等线起步、终端许可，启动时保持未使能。 |
 | 3 手动录包 | `bash scripts/e4.sh record vision` | 自选开始时机，Ctrl+C 保存当前包。下一次录制会新建目录。 |
-| 4 驾驶许可 | `bash scripts/e4.sh enable --terminal` | 在驾驶位确认车辆静止、空挡、车道有效、前方可通行，且所选 LiDAR 模式已就绪。终端二显示 `AWAIT_OPERATOR` 后，在本机前台运行此命令，Ctrl+C 请求停车。 |
+| 4 驾驶许可 | `bash scripts/e4.sh enable --terminal` | 在驾驶位确认车辆静止、空挡、车道有效、前方可通行，且所选 LiDAR 模式已就绪。终端二显示 `WAIT_STABLE_LANE` 时继续等待。同一车道的有效结果连续覆盖至少 1 秒、至少 3 个不同采集帧，且其他条件就绪后，才显示 `AWAIT_OPERATOR`。看到该提示后，在本机前台运行此命令，Ctrl+C 请求停车。 |
 
 驾驶员须能踩刹车接管。许可终端断开或停更超过 0.35 秒会请求停车。也可在另一终端运行 `bash scripts/e4.sh stop`。车辆停稳、回空挡并禁用后，再结束终端二和终端一。实车两圈终点由操作员停车。
 
@@ -23,7 +23,13 @@ bash scripts/e4.sh stack --model v3 --device cuda-private --lidar-mode stop-rang
 
 此模式用彩色画面找 STOP 牌，用 Ouster 点云量牌距。路面回波、路径内障碍和行人均不参与自动净空停车，由驾驶员观察并制动。连续看到近处红色 STOP 牌却取不到可靠牌距时，任务显示 `WAIT_STOP_RANGE` 并请求零速。Ouster 断流、人工接管和许可中断仍会停车。夜间将 `--model v3` 改为 `--model night`。终端 1、3、4 操作相同。
 
-省略 `--lidar-mode` 时采用 `clearance`，启用路径净空检查。所选模式可在终端 2 和 `model_manifest.json` 核对。
+GEM07 的 `stack` 默认采用 `stop-range`。Ouster 提供 STOP 牌距，驾驶员判断前方通行。需要路径点云净空检查时显式传 `--lidar-mode clearance`。启动横幅和 `model_manifest.json` 均记录本次选择。
+
+**行驶中怎样恢复。** 同一图像的状态、路径和请求超过 0.5 秒仍未齐备，旧结果即过期。看 `/sly/control/status` 的 `reason`、`lane_missing`、`observation_age_s` 和 `session_alive`。在 `WAIT_LANE_RECOVERY` 保持原许可终端运行。最近可靠观测后的 20 秒内，三个不同采集帧的车道身份和近场方向一致，系统可恢复跟踪。到达 `WAIT_REAUTHORIZE` 后，等车停稳、空挡、输入恢复并显示 `AWAIT_OPERATOR`，在原会话重新执行 `bash scripts/e4.sh enable --terminal`。人工接管或关键硬件故障需要解除故障并重新进行使能检查。
+
+**先记录实车转弯。** 官方手柄驾驶时，在感知终端执行 `bash scripts/e4.sh perception --model night --device cuda-private --diagnostics`，录包执行 `bash scripts/e4.sh record fusion --add /joy`。检查 `/sly/lane/cache_preview` 的原路径、运动补偿路径、参考时间、位移和航向变化，对照实测车速、挡位、方向盘角和 IMU 的坐标系。车端主动缓存需要这辆车的运动误差界；未完成校核时，预览可以记录，主动模式在路径失效时等待重获。缓存每次最多 3 秒或 0.6 米，缓存速度上限 0.1 m/s。
+
+`WAIT_STOP_DETECTOR` 表示 STOP 检测输出过期。`WAIT_STOP_RANGE` 表示近牌需要进一步测距。车辆等待时继续接收新证据。若车道身份重新编号，`LANE_IDENTITY_RECONFIRM_REQUIRED` 表示仍在等原车道证据。20 秒窗口结束后，车辆静止、空挡且重新就绪时，可在同一会话再次运行 `bash scripts/e4.sh enable --terminal`。行人／锥桶结果超时会显示 `STALE_AUX_DETECTION`。
 
 ### 官方手柄驾驶，同时运行 SLY 感知
 车辆停稳后退出主动 `stack` 或 `session`，关闭已单独启动的 DBW 和 joy。在四个终端各自执行 `cd ~/sly_public`。

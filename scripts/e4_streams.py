@@ -17,7 +17,7 @@ SENSORS = [RGB, INFO, CLOUD, *PAC_REPORTS]
 TYPES = dict(zip(SENSORS, (Image, CameraInfo, PointCloud2, VehicleSpeedRpt, GlobalRpt,
                             SystemRptFloat, SystemRptFloat, SystemRptInt)))
 TYPES.update({'/sly/lane/status': DiagnosticArray, '/sly/lane/local_path': Path,
-              '/sly/control/request': AckermannDriveStamped, '/sly/objects/observations': DiagnosticArray})
+              '/sly/control/request': AckermannDriveStamped, '/sly/objects/stop_observations': DiagnosticArray})
 DRIVERS = {
     'camera': ([RGB, INFO], ['ros2', 'launch', 'depthai_ros_driver', 'rgbd_pcl.launch.py', 'parent_frame:=oak_link']),
     'ouster': ([CLOUD], ['ros2', 'launch', 'basic_launch', 'ouster_driver.launch.py']),
@@ -42,6 +42,24 @@ class StreamMonitor:
         if not 0 <= nanos < 1000000000:
             return
         self.samples[topic].append((time.monotonic(), seconds + nanos * 1e-9))
+
+    def lane_timing(self):
+        topics=(RGB,INFO,'/sly/lane/status','/sly/lane/local_path','/sly/control/request')
+        now=self.node.get_clock().now().nanoseconds*1e-9
+        wall=time.monotonic()
+        timing={}
+        for key in topics:
+            recent=self.samples.get(key)
+            if recent:
+                rx,stamp=recent[-1]
+                timing[key]=dict(stamp_s=stamp,source_age_s=now-stamp,receipt_age_s=wall-rx)
+            else:
+                timing[key]=None
+        missing=[k for k,v in timing.items() if v is None]
+        stale={k:v['stamp_s'] for k,v in timing.items() if v and now-v['stamp_s']>.5}
+        oldest=min(stale.values()) if stale else None
+        return dict(never_seen=missing,first_expired=[k for k,v in stale.items() if v==oldest],
+                    latest_by_topic=timing)
 
     def measures(self):
         now = self.node.get_clock().now().nanoseconds * 1e-9

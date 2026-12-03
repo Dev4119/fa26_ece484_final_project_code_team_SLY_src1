@@ -29,3 +29,6 @@ single_speed_scale: 0.75
 
 # Simulation-only measured-odometry path continuation; no e4 activation.
 runtime_path_cache: true
+cache_age_s: 3.0
+cache_distance_m: 0.6
+recover_support_loss: true

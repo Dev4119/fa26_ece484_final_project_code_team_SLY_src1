@@ -1,5 +1,6 @@
 """Opt-in simulation mission adapter; inherits the one Ackermann outlet and service."""
 from collections import deque
+import json
 import math
 import time
 
@@ -13,7 +14,7 @@ from std_msgs.msg import Header
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
 from .adapter import Adapter
-from .m4_mission import FRONT, HighbayMission, Lane
+from .m4_mission import FRONT, HighbayMission, Lane, LaneStartWindow
 
 
 def seconds(stamp):
@@ -67,14 +68,29 @@ class HighbayAdapter(Adapter):
         lidar_mode = self.declare_parameter('lidar_mode', 'clearance').value
         if lidar_mode == 'stop-range' and self.platform != 'e4':
             raise ValueError('STOP-only ranging is a GEM07 marked-course profile')
-        geometry={}
+        geometry=dict(recover_lane=self.profile=='marked_lap')
         if self.platform=='e4':
             geometry=dict(recover_lane=self.profile=='marked_lap',front=float(self.cfg.get('front_from_base_m',1.835)),
                           rear=float(self.cfg.get('rear_axle_to_base_m',1.2904)),
                           sign_to_line=float(self.cfg.get('sign_to_line_m',0.)),zero_speed_tolerance=0.)
         self.mission = HighbayMission(mode, budget, profile=self.profile,
-                                      max_speed=1. if self.adaptive else self.cfg.get('max_speed',.2),
+                                      max_speed=self.declare_parameter('mission_speed_limit',1.).value if self.adaptive else self.cfg.get('max_speed',.2),
                                       adaptive=self.adaptive, lidar_mode=lidar_mode, **geometry)
+        self.last_preview = {}
+        self.measured_path = None
+        if self.profile == 'marked_lap':
+            from ament_index_python.packages import get_package_share_directory
+            from pathlib import Path as FilePath
+            import yaml
+            from .e4_continuation import MeasuredPath, subscribe, subscribe_camera
+            filename = 'e4_pure_pursuit.yaml' if self.platform=='e4' else 'sim_pure_pursuit.yaml'
+            cfg_path = FilePath(get_package_share_directory('sly_lane_following'))/'config'/filename
+            self.measured_path = MeasuredPath(yaml.safe_load(cfg_path.read_text()))
+            if self.platform=='e4':
+                subscribe(self,self.measured_path)
+            else:
+                self.measured_path.simulation = True
+                subscribe_camera(self,self.measured_path,'/camera/camera_info')
         self.terminal_link=None
         if self.platform=='e4' and self.operator_input=='terminal' and not self.dry:
             from .terminal_permit import TerminalLink
@@ -82,10 +98,18 @@ class HighbayAdapter(Adapter):
         self.source_timing={}
         self.scan_audit={}
         self.cloud_processing_ms=None
+        self.aux_stamp = -math.inf
+        self.aux_reason = 'NO_AUX_OBSERVATION'
+        self.near_box = None
+        self.rejected_scans = []
         self.session_stamp=-math.inf
+        self.alive_stamp=-math.inf
         self.separate=self.declare_parameter('independent_recorder',False).value
+        self.start_window = LaneStartWindow() if self.platform == 'e4' and self.separate else None
         if self.platform=='e4':
             self.create_subscription(Header,'/sly/session/ready' if self.separate else '/sly/session/recording',self.on_session,5)
+        if self.platform == 'e4' and self.separate:
+            self.create_subscription(Header, '/sly/session/alive', self.on_alive, 5)
         self.frames = {}
         self.travel_history = deque(maxlen=250)
         self.create_subscription(Path, '/sly/lane/local_path', self.on_path, 10)
@@ -93,8 +117,17 @@ class HighbayAdapter(Adapter):
         scan_qos=(QoSProfile(depth=2,reliability=ReliabilityPolicy.RELIABLE)
                   if self.platform=='sim' else qos_profile_sensor_data)
         self.create_subscription(PointCloud2, '/ouster/points' if self.platform=='e4' else '/scan/points', self.on_cloud, scan_qos)
-        self.create_subscription(DiagnosticArray, '/sly/objects/observations', self.on_objects, 10)
+        stop_topic = '/sly/objects/stop_observations' if self.platform == 'e4' else '/sly/objects/observations'
+        self.create_subscription(DiagnosticArray, stop_topic, self.on_objects, 10)
+        if self.platform == 'e4':
+            self.create_subscription(DiagnosticArray, '/sly/objects/branch_status', self.on_aux_health, 5)
         self.get_logger().info(f'{self.platform} mission adapter, {self.profile}, {mode}')
+
+    def on_aux_health(self, msg):
+        for row in msg.status:
+            if row.name=='road_users':
+                self.aux_stamp = seconds(msg.header.stamp)
+                self.aux_reason = row.message
 
     def remember_timing(self,name,stamp):
         if not self.diagnostics:
@@ -119,9 +152,42 @@ class HighbayAdapter(Adapter):
             lane = Lane(stamp*1e-9, *row['cmd'], vision,metric,mode,row['path'],epoch)
             self.remember_timing('lane',lane.stamp)
             self.mission.observe_lane(lane)
+            if self.measured_path:
+                if not lane.error() and lane.mode != 'predicted_cached_path' and not self.mission.wait_lane_recovery:
+                    self.measured_path.observe(lane.stamp, lane.path, lane.epoch)
+                elif self.mission.state == 'STOPPED':
+                    self.measured_path.reference = None
+            if self.start_window is not None and not self.mission.armed:
+                self.start_window.observe(lane, self.now())
             self.frames = {s: r for s,r in self.frames.items() if s > stamp}
         elif len(self.frames) > 12:
             del self.frames[min(self.frames)]
+
+    def compatible_partial_frames(self, now):
+        """Never cover a reported zero, identity change or geometric contradiction."""
+        from .observed_corridor import agreement
+        if self.measured_path.reference is None:
+            return False
+        source, path, epoch = self.measured_path.reference
+        for stamp, fields in self.frames.items():
+            if stamp*1e-9 <= source or now-stamp*1e-9 > .5:
+                continue
+            if 'cmd' in fields and fields['cmd'][0] <= 0:
+                return False
+            if 'status' in fields:
+                _,metric,_,identity=fields['status']
+                if metric!='MODEL_GROUND_PROJECTION' or identity!=epoch:
+                    return False
+            if 'path' in fields:
+                points=np.asarray(fields['path'])
+                if points.shape[0]<4 or not agreement(points,path,.25):
+                    return False
+        return True
+
+    def on_alive(self, msg):
+        stamp = seconds(msg.stamp)
+        if msg.frame_id == 'GEM07' and -.05 <= self.now()-stamp <= .5:
+            self.alive_stamp = stamp
 
     def on_session(self, msg):
         stamp=seconds(msg.stamp)
@@ -139,10 +205,24 @@ class HighbayAdapter(Adapter):
         stamp=seconds(msg.header.stamp)
         if stamp<=m.odom_stamp:
             return
-        x=m.pose[0] if m.pose else 0.
+        x,y,yaw=m.pose or (0.,0.,0.)
+        dyaw = 0.
+        if self.measured_path:
+            from .e4_continuation import front_angle
+            angle = self.measured_path.prior(self.measured_path.wheel,stamp)
+            if angle is not None and self.measured_path.prior(self.measured_path.gear,stamp)==3 and m.pose and stamp-m.odom_stamp<=.1:
+                try:
+                    dyaw = self.speed*math.tan(front_angle(angle))/self.measured_path.wheelbase*(stamp-m.odom_stamp)
+                except ValueError:
+                    dyaw = 0.
+            else:
+                dyaw = 0.
         if m.pose and stamp-m.odom_stamp<=.5:
-            x+=(stamp-m.odom_stamp)*(self.speed+m.speed)*.5
-        m.odom(stamp,x,0.,0.,self.speed)
+            distance=(stamp-m.odom_stamp)*(self.speed+m.speed)*.5
+            x+=distance*math.cos(yaw+dyaw/2)
+            y+=distance*math.sin(yaw+dyaw/2)
+            yaw+=dyaw
+        m.odom(stamp,x,y,yaw,self.speed)
         self.travel_history.append((stamp,m.travel))
 
     def on_request(self, msg):
@@ -171,7 +251,16 @@ class HighbayAdapter(Adapter):
         position, q = msg.pose.pose.position, msg.pose.pose.orientation
         yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
         stamp = seconds(msg.header.stamp)
-        self.mission.odom(stamp, position.x, position.y, yaw, msg.twist.twist.linear.x)
+        v, w = msg.twist.twist.linear.x, msg.twist.twist.angular.z
+        self.mission.odom(stamp, position.x, position.y, yaw, v)
+        if self.measured_path and self.measured_path.simulation:
+            motion = self.measured_path
+            if v < -.001 or not math.isfinite(v+w) or (abs(v)<.001 and abs(w)>.01):
+                motion.samples.clear()
+                motion.reference = None
+            elif not motion.samples or stamp>motion.samples[-1][0]:
+                delta=math.atan(motion.wheelbase*w/v) if v>=.001 else 0.
+                motion.samples.append((stamp,max(0.,v),delta,None))
         if not self.travel_history or stamp > self.travel_history[-1][0]:
             self.travel_history.append((stamp, self.mission.travel))
 
@@ -224,6 +313,8 @@ class HighbayAdapter(Adapter):
             return
         signs = []
         near_sign_unranged = False
+        near_boxes = []
+        ranged_boxes = []
         for obj in msg.status:
             fields = {kv.key:kv.value for kv in obj.values}
             if obj.name != 'stop sign':
@@ -231,13 +322,49 @@ class HighbayAdapter(Adapter):
             try:
                 if fields.get('valid','').lower() != 'true':
                     # Apparent size is a warning, never a substitute for metric range.
-                    near_sign_unranged |= (float(fields.get('box_height_fraction', 0)) >= .08
-                                           and float(fields.get('face_red_fraction') or 0) >= .16)
+                    if (float(fields.get('box_height_fraction', 0)) >= .08
+                            and float(fields.get('face_red_fraction') or 0) >= .16):
+                        box=json.loads(fields['xyxy'])
+                        if (isinstance(box,list) and len(box)==4 and all(isinstance(x,(int,float)) and math.isfinite(x) for x in box)
+                                and box[2]>box[0] and box[3]>box[1]):
+                            near_boxes.append(box)
                     continue
                 signs.append((float(fields['forward_m']), float(fields['lateral_m']),
                               int(fields['range_scan_stamp_ns'])*1e-9))
+                if fields.get('xyxy'):
+                    ranged_boxes.append((json.loads(fields['xyxy']), signs[-1]))
             except (KeyError, ValueError):
                 continue
+        from .m4_mission import box_overlap, confirmed_other_side
+        if near_boxes:
+            near_sign_unranged = True
+            matches = [box for box in near_boxes if self.near_box and box_overlap(self.near_box,box)]
+            if len(matches)==1:
+                self.near_box = matches[0]
+            elif not self.mission.range_wait:
+                # A different apparent face starts a new track. Multiple boxes
+                # overlapping an existing track do not count as corroboration.
+                self.near_box = max(near_boxes,key=lambda b:(b[2]-b[0])*(b[3]-b[1]))
+                self.mission.range_misses = 0
+            self.rejected_scans.clear()
+        elif self.mission.range_wait:
+            lane = self.mission.lane
+            outside = [sample for box,sample in ranged_boxes if self.near_box and box_overlap(self.near_box,box)
+                       and lane and not lane.error() and lane.mode!='predicted_cached_path'
+                       and abs(lane.stamp-stamp)<=.15 and abs(sample[2]-stamp)<=.15
+                       and confirmed_other_side(lane.path, sample[0]+self.mission.rear, sample[1])]
+            if len(outside)==1 and abs(self.speed)<.05:
+                scan = outside[0][2]
+                if self.rejected_scans and scan-self.rejected_scans[-1]>.5:
+                    self.rejected_scans.clear()
+                if not self.rejected_scans or scan>self.rejected_scans[-1]:
+                    self.rejected_scans.append(scan)
+                if len(self.rejected_scans)>=3 and self.mission.event_station is None:
+                    self.mission.range_wait = False
+                    self.rejected_scans.clear()
+                    self.near_box = None
+            else:
+                self.rejected_scans.clear()
         travel = None
         if self.travel_history:
             measurements = list(self.travel_history)
@@ -266,6 +393,8 @@ class HighbayAdapter(Adapter):
             res.success, res.message = True, self.mission.reason
         elif self.operator_input=='terminal' and not local_start:
             res.success,res.message=False,'USE_LOCAL_TERMINAL_ENABLE'
+        elif self.start_window is not None and self.mission.state == 'STOPPED':
+            res.success,res.message=False,'RESTART_TRIAL_REQUIRED'
         elif local_start and (self.mission.lane is None or self.mission.lane.error()):
             res.success,res.message=False,'WAIT_FOR_CURRENT_LANE'
         elif self.dry or self.competing():
@@ -274,6 +403,8 @@ class HighbayAdapter(Adapter):
             res.success,res.message=False,'REQUIRE_DISABLED_NEUTRAL'
         else:
             fault=self.physical_fault() if self.platform=='e4' else ''
+            if not fault and self.start_window is not None:
+                fault = self.mission.health(self.now()) or self.start_window.blocker(self.now())
             if fault:
                 res.success,res.message=False,fault
             else:
@@ -293,6 +424,10 @@ class HighbayAdapter(Adapter):
             return self.hardware_fault
         if not 0<=self.age_clock()-self.feedback_time<=.5:
             return 'STALE_VEHICLE_SPEED'
+        if self.separate and self.mission.armed:
+            if not -.05 <= self.now()-self.alive_stamp <= .5:
+                return 'SESSION_HEARTBEAT_LOST'
+            return ''
         if not -.05<=self.now()-self.session_stamp<=.5:
             return 'SESSION_INPUTS_UNAVAILABLE' if self.separate else 'SESSION_RECORDING_UNAVAILABLE'
         return ''
@@ -311,7 +446,33 @@ class HighbayAdapter(Adapter):
             self.ever_armed=False
             self.e4_state='RELEASED'
         m.terminal_limit=self.terminal_limit
+        was_armed = m.armed
         speed, steering = m.tick(self.now())
+        if self.measured_path and m.armed and m.state=='WAIT_LANE_RECOVERY':
+            can_continue = (m.handoff and not m.range_wait and m.event_station is None
+                            and m.range_misses == 0
+                            and m.reason in ('STALE_LANE','WAIT_CURRENT_OBSERVATION')
+                            and m.zero_pending is None and self.compatible_partial_frames(self.now())
+                            and (m.lidar_mode=='stop-range' or (not m.scan_without_path and m.clearance is not None))
+                            and m.health(self.now()) in ('','STALE_LANE'))
+            from .finite_path import FinitePathCache
+            from .m4_mission import LANE_INPUT_DELAYS
+            can_continue = can_continue and m.lane is not None and (
+                (m.reason == 'STALE_LANE' and not m.lane.error()) or
+                m.lane.error() in (FinitePathCache.SUPPORT_FAILURES | LANE_INPUT_DELAYS))
+            if can_continue:
+                try:
+                    cached = self.measured_path.predict(self.now(), active=True)
+                    speed = min(m.cache_speed_limit(self.now()),m.max_speed,m.terminal_limit,cached['speed'])
+                    steering = cached['steering_angle']
+                    self.last_preview = dict(cache_age_s=cached['cache_age_s'], cache_distance_m=cached['cache_travel_m'])
+                    m.state, m.out_speed, m.out_steer = 'CACHED_PATH', speed, steering
+                except ValueError as error:
+                    self.last_preview = dict(cache_reason=str(error))
+        if was_armed and m.reauth_required and self.terminal_link:
+            self.terminal_link.drop()
+            if self.start_window:
+                self.start_window = LaneStartWindow()
         if not self.dry and not competing:
             if self.platform=='sim':
                 self.pubs['sim'].publish(AckermannDrive(speed=float(speed), steering_angle=float(steering)))
@@ -325,6 +486,7 @@ class HighbayAdapter(Adapter):
                       steering=steering, actual_speed=m.speed, travel_m=m.travel,
                       handoff=m.handoff, stop_count=m.stops, resume_count=m.resumes)
         if self.platform=='e4':
+            values['road_users_health'] = self.aux_reason if -.05 <= self.now()-self.aux_stamp <= .5 else 'STALE_AUX_DETECTION'
             values.update(e4_state=self.e4_state,operator_permission=self.permission_held(),
                           operator_input=self.operator_input,keyboard_session=self.keyboard_session,
                           hardware_fault=fault)
@@ -339,7 +501,22 @@ class HighbayAdapter(Adapter):
                     or ('STOP_RANGE_REQUIRED' if m.range_wait else '')
                     or ('REQUIRE_DISABLED_NEUTRAL' if self.enabled_report or self.gear!=2 else '')
                     or ('VEHICLE_MOVING' if abs(m.speed)>=.05 else '')
+                    or ('RESTART_TRIAL_REQUIRED' if m.state == 'STOPPED' else '')
+                    or self.start_window.blocker(self.now())
                     or ('OBSERVE_ONLY' if self.dry else 'AWAIT_OPERATOR'))
+        if m.recover_lane:
+            now = self.now()
+            if m.state in ('WAIT_LANE_RECOVERY','CACHED_PATH'):
+                values.update(self.last_preview)
+            values.update(first_degradation=m.recovery_reason if m.wait_lane_recovery else None,
+                          path_source=m.lane.mode if m.lane else 'none',
+                          observation_age_s=(now-m.last_measured_lane if m.last_measured_lane is not None else None),
+                          recovery_age_s=(now-m.recovery_started if m.recovery_started is not None else None),
+                          session_alive=(-.05 <= now-self.alive_stamp <= .5) if self.separate else None)
+            if m.state=='CACHED_PATH':
+                values['path_source']='predicted_cached_path'
+            if self.frames:
+                values['lane_missing'] = sorted({'cmd','status','path'} - self.frames[max(self.frames)].keys())
         if self.adaptive:
             values.update(command_acceleration=m.acceleration,command_jerk=m.jerk)
         values.update(lidar_mode=m.lidar_mode, stop_range_wait=m.range_wait, event_station_m=m.event_station, dry_run=self.dry,

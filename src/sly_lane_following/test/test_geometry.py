@@ -65,3 +65,18 @@ def test_e4_uses_its_own_geometry():
 
 def test_bad_extrinsics_rejected():
  with pytest.raises(ValueError):GroundProjector({**CFG,'camera_xyz_rear':[0,0,0]})
+
+
+@pytest.mark.parametrize('scale', [.15, .8, 2.])
+def test_observed_tangents_match_original_local_quadratic(scale):
+    from sly_lane_following.geometry import smooth_boundary
+    x = np.linspace(0., 8., 35)
+    pts = scale * np.c_[x, np.sin(x) + .04 * x**2]
+    raw, tangent = smooth_boundary(pts)
+    sample = np.linspace(0., np.linalg.norm(np.diff(pts, axis=0), axis=1).sum(), len(raw))
+    expected = []
+    for k in range(len(raw)):
+        idx = np.argsort(abs(sample - sample[k]))[:9]
+        slope = np.polyfit(sample[idx] - sample[k], raw[idx], 2)[1]
+        expected.append(slope / np.linalg.norm(slope))
+    np.testing.assert_allclose(tangent, expected, rtol=0., atol=1e-11)

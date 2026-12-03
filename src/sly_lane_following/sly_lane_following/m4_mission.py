@@ -7,6 +7,7 @@ from statistics import median
 FRONT = 1.442002    # base_link to most forward collision point, simulated GEM
 REAR = 0.87         # base_link lies ahead of the rear-axle path reference
 MAX_AGE = 0.5
+LANE_INPUT_DELAYS = frozenset({'STALE_IMAGE','STALE_IMAGE_HEADER','CAMERA_INFO_MISSING'})
 NO_LANE = {'NO_SUPPORTED_EGO_PAIR', 'INITIALIZING_CORRIDOR', 'VISION_VALID_PIXELS_ONLY'}
 STARTUP_METRIC = {'NO_RELIABLE_SINGLE_BOUNDARY', 'INITIALIZING_METRIC_WIDTH',
                   'INITIALIZING_CORRIDOR', 'NO_SUPPORTED_EGO_PAIR',
@@ -56,6 +57,40 @@ class Lane:
         return abs(math.atan(slope)) <= math.radians(18) and abs(near[1]) <= .7
 
 
+class LaneStartWindow:
+    """Require continuous fresh, usable observations before GEM07 operator enable."""
+    def __init__(self):
+        self.frames = 0
+        self.first_stamp = self.last_stamp = self.first_receipt = self.last_receipt = None
+        self.epoch = None
+
+    def observe(self, lane, now):
+        stamp = lane.stamp
+        if self.last_stamp is not None and stamp <= self.last_stamp:
+            return
+        continuous = (self.frames and self.epoch == lane.epoch
+                      and self.last_receipt <= now
+                      and -.05 <= now - self.last_stamp <= MAX_AGE
+                      and stamp - self.last_stamp <= MAX_AGE)
+        if not continuous:
+            self.frames = 0
+        self.last_stamp, self.last_receipt, self.epoch = stamp, now, lane.epoch
+        if lane.error() or lane.mode == 'predicted_cached_path' or not -.05 <= now - stamp <= MAX_AGE:
+            self.frames = 0
+            return
+        if not self.frames:
+            self.first_stamp, self.first_receipt = stamp, now
+        self.frames += 1
+
+    def blocker(self, now):
+        if self.last_stamp is None or not -.05 <= now - self.last_stamp <= MAX_AGE:
+            return 'STALE_LANE'
+        if (self.frames >= 3 and self.last_stamp - self.first_stamp >= 1.
+                and self.last_receipt - self.first_receipt >= 1. and now >= self.last_receipt):
+            return ''
+        return 'WAIT_STABLE_LANE'
+
+
 def sign_station(path, forward, lateral, rear=REAR, front=FRONT):
     """Right roadside of this observed path, arc station relative to base_link."""
     if not math.isfinite(forward) or not math.isfinite(lateral) or forward <= front:
@@ -88,6 +123,31 @@ def sign_station(path, forward, lateral, rear=REAR, front=FRONT):
     return None
 
 
+def box_overlap(a,b):
+    if len(a)!=4 or len(b)!=4 or not all(math.isfinite(x) for x in (*a,*b)):
+        return False
+    ix = max(0., min(a[2],b[2])-max(a[0],b[0]))
+    iy = max(0., min(a[3],b[3])-max(a[1],b[1]))
+    union = (a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-ix*iy
+    return union>0 and ix*iy/union >= .4
+
+
+def confirmed_other_side(path, x, y):
+    # Only a measured left-side roadside face within the longitudinal span of
+    # a current path can disprove the right-side route association.
+    from math import hypot
+    matches = []
+    for a,b in zip(path,path[1:]):
+        dx,dy = b[0]-a[0],b[1]-a[1]
+        length = hypot(dx,dy)
+        if length<1e-4:
+            continue
+        along = ((x-a[0])*dx+(y-a[1])*dy)/length
+        if 0<=along<=length:
+            matches.append(((y-a[1])*dx-(x-a[0])*dy)/length)
+    return bool(matches) and all(d>=.95 for d in matches)
+
+
 class HighbayMission:
     """One authorization per trial; motion/clock faults never automatically rearm."""
     def __init__(self, mode='wait_lane', budget=20., *, profile='commissioning', front=FRONT, rear=REAR,
@@ -108,6 +168,11 @@ class HighbayMission:
         self.recovery_epoch = None
         self.recovery_count = 0
         self.recovery_first = None
+        self.last_measured_lane = None
+        self.recovery_started = None
+        self.recovery_previous = None
+        self.reauth_required = False
+        self.recovery_reason = None
         self.scan_without_path = False
         self.scan_path_stamp = None
         self.zero_pending = None
@@ -138,6 +203,7 @@ class HighbayMission:
 
     def stop(self, reason):
         self.armed = False
+        self.reauth_required = False
         self.state, self.reason = 'STOPPED', reason
         self.out_speed = self.out_steer = 0.
 
@@ -162,14 +228,18 @@ class HighbayMission:
             self.still_since=self.stop_zero_speed=None
             self.hold_duration=0.
 
-    def begin_lane_wait(self):
+    def begin_lane_wait(self, reason='WAIT_CURRENT_OBSERVATION'):
+        if self.recovery_started is None:
+            self.recovery_started = self.last_measured_lane
+            self.recovery_reason = reason
+        self.recovery_previous = None
         self.wait_lane_recovery = True
         self.recovery_count = 0
         self.recovery_first = None
         self.out_speed = self.out_steer = 0.
         if self.smoother:
             self.smoother.reset()
-        self.state, self.reason = 'WAIT_LANE_RECOVERY','WAIT_CURRENT_OBSERVATION'
+        self.state, self.reason = 'WAIT_LANE_RECOVERY', reason
 
     def pending_zero(self, stamp, now):
         if not self.recover_lane:
@@ -181,7 +251,7 @@ class HighbayMission:
         if self.zero_pending is None:
             self.zero_pending, self.zero_pending_since = stamp,now
         elif stamp != self.zero_pending:
-            self.stop('INCOMPLETE_ZERO_LANE_FRAME')
+            self.zero_pending, self.zero_pending_since = stamp, now
 
     def scan(self, stamp, clearance, obstacle=None, *, missing_path=False, path_stamp=None):
         if stamp < self.scan_stamp:
@@ -206,21 +276,35 @@ class HighbayMission:
     def observe_lane(self, lane):
         if self.lane and lane.stamp <= self.lane.stamp:
             return
+        if (self.armed and self.handoff and self.recover_lane and not self.wait_lane_recovery
+                and self.lane is not None and lane.stamp-self.lane.stamp > MAX_AGE):
+            self.begin_lane_wait('STALE_LANE')
         if self.zero_pending is not None:
             if lane.stamp > self.zero_pending:
-                self.stop('INCOMPLETE_ZERO_LANE_FRAME')
+                self.begin_lane_wait('INCOMPLETE_ZERO_LANE_FRAME')
             if lane.stamp >= self.zero_pending:
                 self.zero_pending = self.zero_pending_since = None
         self.lane = lane
         err = lane.error()
-        if self.armed and self.recover_lane and self.handoff:
+        if self.armed and self.recover_lane and (self.handoff or self.wait_lane_recovery):
             from .observed_corridor import SUPPORT_FAILURES
             # A one-frame RGB alignment disagreement withholds a target.
             # Explicit near conflicts and observed obstacles retain their faults.
-            if err in ('NO_START_PATH', 'CENTER_TEMPORAL_DISAGREEMENT') or err in SUPPORT_FAILURES:
+            if err in LANE_INPUT_DELAYS:
+                self.begin_lane_wait(err)
+                self.recovery_reason=err
+                return
+            if err in ('NO_START_PATH','CENTER_TEMPORAL_DISAGREEMENT','CACHE_EXPIRED',
+                       'CACHE_SUPPORT_EXHAUSTED','CACHE_EMPTY','MOTION_TIME_GAP','MOTION_STALE',
+                       'MOTION_UNCERTAIN') or err in SUPPORT_FAILURES:
                 self.begin_lane_wait()
                 return
             if not err and lane.epoch != self.recovery_epoch:
+                if self.wait_lane_recovery and lane.epoch is not None and self.recovery_epoch is not None:
+                    # A tracker can start a new epoch after losing both markings.
+                    # Retain the original deadline and STOP event while stationary.
+                    self.begin_lane_wait('LANE_IDENTITY_RECONFIRM_REQUIRED')
+                    return
                 self.stop('LANE_IDENTITY_RECONFIRM_REQUIRED')
                 return
             if not err and self.wait_lane_recovery:
@@ -230,11 +314,25 @@ class HighbayMission:
                 if lane.mode == 'predicted_cached_path':
                     self.begin_lane_wait()
                 else:
+                    previous = self.recovery_previous
+                    if previous is not None:
+                        from .observed_corridor import agreement
+                        import numpy as np
+                        if (lane.stamp - previous.stamp > MAX_AGE or
+                                not agreement(np.asarray(lane.path), np.asarray(previous.path), .25)):
+                            self.recovery_count = 0
+                            self.recovery_first = None
+                    self.recovery_previous = lane
                     self.recovery_count += 1
                     if self.recovery_first is None:
                         self.recovery_first = lane.stamp
+        if self.armed and self.wait_lane_recovery and err:
+            self.recovery_count = 0
+            self.recovery_first = self.recovery_previous = None
         if err and self.armed and (self.handoff or err != 'NO_START_PATH'):
             self.stop(err)
+        if not err and lane.mode != 'predicted_cached_path' and not self.wait_lane_recovery:
+            self.last_measured_lane = lane.stamp
         self.lane_count = self.lane_count+1 if not err and lane.aligned() else 0
 
     def objects(self, stamp, signs, travel_at_image, *, near_sign_unranged=False):
@@ -305,6 +403,9 @@ class HighbayMission:
         return ''
 
     def health(self, now):
+        clearance_fault = self._clearance_fault()
+        if clearance_fault:
+            return clearance_fault
         for name, stamp in (('ODOMETRY', self.odom_stamp), ('SCAN', self.scan_stamp),
                             ('OBJECTS', self.objects_stamp),
                             ('LANE', self.lane.stamp if self.lane else -math.inf)):
@@ -312,12 +413,44 @@ class HighbayMission:
                 return 'STALE_'+name
         if self.zero_pending_since is not None and now-self.zero_pending_since>MAX_AGE:
             return 'INCOMPLETE_ZERO_LANE_FRAME'
-        return self._clearance_fault()
+        return ''
+
+    def cache_speed_limit(self, now):
+        if self.last_measured_lane is None:
+            return 0.
+        # Shed the final 0.1 m/s over the last second of supported motion.
+        remaining = max(0., 3. - (now-self.last_measured_lane))
+        return min(.1, .1*remaining)
+
+    def wait_output(self):
+        # At a confirmed line the traffic event owns the hold. Fresh lane and
+        # STOP inputs are still required before the normal RESUME transition.
+        if self.event_station is not None:
+            remaining = self.event_station-self.travel-self.front-.5-self.sign_to_line
+            if remaining <= .015:
+                self.state = 'STOP_HOLD'
+                if abs(self.speed)<.05:
+                    if self.still_since is None:
+                        self.still_since=self.odom_stamp
+                    self.hold_duration=self.odom_stamp-self.still_since
+                    if abs(self.speed)<=self.zero_speed_tolerance:
+                        self.stop_zero_speed=abs(self.speed)
+                self.stops=self.resumes+1
+        return 0., 0.
+
+    def expire_recovery(self):
+        self.armed = False
+        self.reauth_required = True
+        self.state, self.reason = 'WAIT_REAUTHORIZE', 'RECOVERY_WINDOW_EXPIRED'
+        self.out_speed = self.out_steer = 0.
+        self.handoff = False
+        self.zero_pending = self.zero_pending_since = None
+        return 0., 0.
 
     def arm(self, now):
         if self.armed:
             return True, 'ALREADY_ENABLED'
-        if self.used:
+        if self.used and not self.reauth_required:
             return False, 'RESTART_TRIAL_REQUIRED'
         fault = self.health(now)
         if self.range_wait:
@@ -325,8 +458,16 @@ class HighbayMission:
         if fault or abs(self.speed) >= .05:
             return False, fault or 'VEHICLE_MOVING'
         err = self.lane.error()
-        if err and err != 'NO_START_PATH':
+        if err and (self.reauth_required or err != 'NO_START_PATH'):
             return False, err
+        if self.reauth_required and self.lane.mode=='predicted_cached_path':
+            return False, 'WAIT_FOR_CURRENT_LANE'
+        self.reauth_required = False
+        self.recovery_started = None
+        self.wait_lane_recovery = False
+        self.recovery_count = 0
+        self.recovery_epoch = self.lane.epoch
+        self.last_measured_lane = self.lane.stamp
         self.armed = self.used = True
         self.origin = self.pose
         self.lane_count = 0
@@ -346,20 +487,46 @@ class HighbayMission:
             return self.out_speed, self.out_steer
         self.last_tick = now
         fault = self.health(now)
+        stop_detector_late = self.recover_lane and fault == 'STALE_OBJECTS'
+        if stop_detector_late:
+            # The STOP detector does not own the twenty-second lane-evidence clock.
+            fault = ''
+            if self.lane is None or not -.05 <= now-self.lane.stamp <= MAX_AGE:
+                fault = 'STALE_LANE'
+            elif self.zero_pending_since is not None and now-self.zero_pending_since > MAX_AGE:
+                fault = 'INCOMPLETE_ZERO_LANE_FRAME'
+        if (0 < dt <= MAX_AGE and self.recover_lane and
+                fault in ('STALE_LANE', 'INCOMPLETE_ZERO_LANE_FRAME')):
+            self.begin_lane_wait(fault)
+            if now - self.recovery_started >= 20.:
+                return self.expire_recovery()
+            return self.wait_output()
         if not 0 < dt <= MAX_AGE or fault:
             self.stop(fault or 'CONTROL_CLOCK_DISCONTINUITY')
             return 0., 0.
         if not self.handoff and self.lane_count >= 3:
             self.handoff = True
             self.recovery_epoch = self.lane.epoch
+        if self.recovery_started is not None and now-self.recovery_started >= 20.:
+            return self.expire_recovery()
         if self.wait_lane_recovery:
             clear_for_new_path = (self.recovery_first is not None and self.scan_path_stamp is not None
                                   and self.scan_path_stamp >= self.recovery_first and not self.scan_without_path
                                   and self.clearance is not None and not self._clearance_fault())
             if self.recovery_count < 3 or self.zero_pending is not None or (self.lidar_mode == 'clearance' and not clear_for_new_path):
                 self.state,self.reason = 'WAIT_LANE_RECOVERY', ('WAIT_PATH_AND_FRESH_CLEARANCE' if self.lidar_mode == 'clearance' else 'WAIT_CURRENT_OBSERVATION')
-                return 0.,0.
+                if not self.lane.error() and self.lane.epoch != self.recovery_epoch:
+                    self.reason = 'LANE_IDENTITY_RECONFIRM_REQUIRED'
+                return self.wait_output()
             self.wait_lane_recovery = False
+            self.recovery_started = None
+            self.last_measured_lane = self.lane.stamp
+        if stop_detector_late:
+            self.state,self.reason = 'WAIT_STOP_DETECTOR','STALE_OBJECTS'
+            self.out_speed=self.out_steer=0.
+            if self.smoother:
+                self.smoother.reset()
+            return self.wait_output()
         if self.range_wait:
             self.state, self.reason = 'WAIT_STOP_RANGE', 'STOP_RANGE_REQUIRED'
             self.out_speed = self.out_steer = 0.
@@ -392,6 +559,8 @@ class HighbayMission:
             self.state = 'WAIT_LANE'
             target_speed = target_steer = 0.
 
+        if self.range_misses > 0 and self.event_station is None and self.lidar_mode == 'stop-range':
+            target_speed = min(target_speed, .1)
         if self.event_station is not None:
             remaining = self.event_station-self.travel-self.front-.5-self.sign_to_line
             self.state = 'STOP_APPROACH'
@@ -412,7 +581,7 @@ class HighbayMission:
                     self.hold_duration=self.odom_stamp-self.still_since
                     if abs(self.speed)<=self.zero_speed_tolerance:
                         self.stop_zero_speed=abs(self.speed)
-                    if self.hold_duration>=2. and self.stop_zero_speed is not None and self.handoff and lane.speed > 0:
+                    if self.hold_duration>=2. and self.stop_zero_speed is not None and self.handoff and lane.speed > 0 and lane.mode != 'predicted_cached_path':
                         self.state = 'RESUME'
                         self.served_station, self.event_station = self.event_station, None
                         self.still_since = None
@@ -441,5 +610,14 @@ class HighbayMission:
         else:
             ds = max(-.35*dt, min(.2*dt, target_speed-self.out_speed))
             self.out_speed = 0. if target_speed == 0. else self.out_speed+ds
+        if lane.mode == 'predicted_cached_path' and self.handoff:
+            limit = self.cache_speed_limit(now)
+            if self.out_speed > limit:
+                before = previous_speed if self.smoother else self.out_speed
+                self.out_speed = limit
+                if self.smoother:
+                    self.smoother.reset(limit)
+                    self.acceleration = (limit-before)/dt
+                    self.jerk = (self.acceleration-previous_accel)/dt
         self.out_steer += max(-.6*dt, min(.6*dt, target_steer-self.out_steer))
         return self.out_speed, self.out_steer

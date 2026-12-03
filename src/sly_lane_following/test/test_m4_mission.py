@@ -136,6 +136,22 @@ def test_camera_frames_on_same_lidar_scan_do_not_confirm_a_sign():
     assert m.event_station==5.
 
 
+def test_cache_output_caps_previous_cruise_and_tapers_before_expiry():
+    from dataclasses import replace
+    m=HighbayMission(profile='marked_lap',recover_lane=True,adaptive=True,max_speed=.2)
+    lane=lambda t:replace(observed(t),epoch='ego')
+    feed(m,0.,path=lane)
+    assert m.arm(0.)[0]
+    for i in range(1,101):
+        feed(m,i/20.,path=lane)
+    assert m.out_speed>.15
+    cached=lambda t:replace(lane(t),mode='predicted_cached_path',speed=.1)
+    for i in range(101,161):
+        feed(m,i/20.,path=cached)
+        assert 0.<=m.out_speed<=.1
+    assert m.last_measured_lane==5. and m.out_speed==0.
+
+
 def test_marked_lap_stops_for_positive_hit_even_without_ground_evidence():
     m = HighbayMission('wait_lane', profile='marked_lap')
     for t in (0.,.1,.2):
@@ -170,19 +186,28 @@ def test_marked_lane_waits_for_same_epoch_three_frames_and_new_path_scan():
     assert m.tick(.44)[0]>0. and m.state=='STOP_APPROACH'
     m.pending_zero(.45,.45)
     m.observe_lane(replace(empty(.45),epoch='known'))
-    m.observe_lane(replace(observed(.46),epoch='other'))
-    assert not m.armed and m.reason=='LANE_IDENTITY_RECONFIRM_REQUIRED'
+    for i in range(46, 56):
+        t=i/100.
+        m.observe_lane(replace(observed(t),epoch='other'))
+        assert m.tick(t)==(0.,0.) and m.armed
+        assert m.reason=='LANE_IDENTITY_RECONFIRM_REQUIRED'
+    assert m.recovery_count==0 and m.event_station==3.
 
 
 def test_incomplete_zero_frame_never_resumes_with_unrelated_positive_request():
     m=HighbayMission(profile='marked_lap',recover_lane=True)
-    feed(m,0.,path=observed)
+    from dataclasses import replace
+    same=lambda stamp: replace(observed(stamp),epoch='ego')
+    feed(m,0.,path=same)
     assert m.arm(0.)[0]
     for k in range(1,4):
-        feed(m,.1*k,path=observed)
+        feed(m,.1*k,path=same)
     m.pending_zero(.4,.4)
-    m.observe_lane(observed(.41))
-    assert not m.armed and m.reason=='INCOMPLETE_ZERO_LANE_FRAME'
+    m.observe_lane(same(.41))
+    assert m.out_speed==0. and m.armed and m.wait_lane_recovery
+    assert m.recovery_count==1
+    m.observe_lane(same(.41))
+    assert m.recovery_count==1
 
 def test_stop_range_mode_requires_fresh_transport_and_confirmed_sign_distance():
     m = HighbayMission(profile='marked_lap',lidar_mode='stop-range')
@@ -211,3 +236,46 @@ def test_stop_range_mode_requires_fresh_transport_and_confirmed_sign_distance():
         m.objects(t,[],m.travel)
         m.tick(t)
     assert not m.armed and m.reason=='STALE_SCAN'
+
+
+def test_gem07_operator_readiness_requires_distinct_continuous_frames():
+    from sly_lane_following.m4_mission import LaneStartWindow
+    window = LaneStartWindow()
+    for n in range(11):
+        t = n / 10
+        window.observe(observed(t), t + .125)
+        if n < 10:
+            assert window.blocker(t + .125) == 'WAIT_STABLE_LANE'
+    assert window.blocker(1.125) == ''
+    assert window.blocker(1.501) == 'STALE_LANE'
+    # A new receipt must catch expiry even if no readiness poll ran in the gap.
+    window.observe(observed(1.4), 1.54)
+    assert window.blocker(1.54) == 'WAIT_STABLE_LANE'
+    for _ in range(6):
+        window.observe(observed(1.4), 1.56)
+    assert window.frames == 1
+    window.observe(empty(1.5), 1.57)
+    assert window.frames == 0
+    window.observe(observed(1.6), 1.7)
+    new = observed(1.7)
+    new.epoch = 'new-corridor'
+    window.observe(new, 1.8)
+    assert window.frames == 1
+    window.observe(observed(3.0), 2.8)
+    assert window.blocker(2.8) == 'STALE_LANE'
+
+
+def test_gem07_late_lane_after_arm_still_stops():
+    m = HighbayMission('wait_lane', profile='marked_lap', recover_lane=True, lidar_mode='stop-range')
+    feed(m, 2., path=observed)
+    assert m.arm(2.)[0]
+    for t in (2.2, 2.4, 2.501):
+        m.odom(t, 0., 0., 0., 0.)
+        m.scan(t, None)
+        m.objects(t, [], 0.)
+        m.tick(t)
+    assert (m.state, m.reason) == ('WAIT_LANE_RECOVERY', 'STALE_LANE')
+    assert m.armed and m.out_speed == 0.
+    # Missing epoch cannot establish same-lane recovery.
+    feed(m, 2.55, path=observed)
+    assert not m.armed and m.reason == 'LANE_IDENTITY_RECONFIRM_REQUIRED'

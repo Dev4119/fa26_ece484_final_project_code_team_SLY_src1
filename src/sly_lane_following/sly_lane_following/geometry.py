@@ -41,6 +41,10 @@ class GroundProjector:
         return pixels[:,:2]/pixels[:,2,None]
 
 
+# Least-squares coefficients for nine unit-spaced samples centered at zero.
+_TANGENT_QUADRATIC, _TANGENT_LINEAR, _ = np.polyfit(np.arange(-4., 5.), np.eye(9), 2)
+
+
 def smooth_boundary(points):
     """Smooth only along the observed arc, with no extension past either end."""
     points=np.asarray(points,dtype=float)
@@ -53,11 +57,15 @@ def smooth_boundary(points):
     sample=np.linspace(0,distance[-1],max(12,int(distance[-1]/.12)))
     # Local quadratic tangents avoid a global polynomial flattening a sharp bend.
     raw=np.column_stack([np.interp(sample,distance,points[:,j]) for j in range(2)])
-    tangent=np.empty_like(raw)
-    for k in range(len(sample)):
-        idx=np.argsort(abs(sample-sample[k]))[:min(9,len(sample))]
-        for j in range(2):
-            tangent[k,j]=np.polyfit(sample[idx]-sample[k],raw[idx,j],2)[1]
+    # Every nine-nearest fit uses consecutive, equally spaced arc samples.
+    # Fit all windows with the same quadratic basis, including one-sided endpoints.
+    index = np.arange(len(sample))
+    start = np.clip(index - 4, 0, len(sample) - 9)
+    windows = np.lib.stride_tricks.sliding_window_view(raw, 9, axis=0)
+    slope = windows @ _TANGENT_LINEAR
+    quadratic = windows @ _TANGENT_QUADRATIC
+    offset = (index - start - 4)[:, None]
+    tangent = (slope[start] + 2 * offset * quadratic[start]) / (sample[1] - sample[0])
     norm=np.linalg.norm(tangent,axis=1)
     if np.any(norm<.1):raise ValueError('BOUNDARY_TANGENT_INVALID')
     tangent/=norm[:,None]

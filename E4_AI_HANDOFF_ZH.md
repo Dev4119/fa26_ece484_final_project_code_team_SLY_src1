@@ -97,7 +97,7 @@ https://github.com/learningintheworld/fa26_ece484_final_project_code_team_SLY
 
 **最新局部及完整回归：**110–114秒night有效88/120→120/120，v3为120/120且转向不变；15–17秒直线、20–23秒弯道及65–67秒多线竞争对照无有效性或转向变化。使用冻结的真实RGB网络输出完整处理3,870帧，v3有效3310→3310（85.53%），night为2827→3312（73.05%→85.58%）；恢复112.935秒至结束的485帧，没有原有效帧变无效。night另有79个原有效帧转向改变，最大差0.1713 rad，不能声称其他所有帧完全不变。两模型仍在约0–11.2秒、38.9–46.3秒无效，不是全段验收通过。原图、边界身份、中心线及请求图在本地`results/near_priority_v1/`，未上传GitHub。
 
-**Highbay与实车区别：**Highbay使用可靠图像订阅，`runtime_cache.py`已接入仿真实时节点，以实测`/odom`补偿，最多1.5秒/0.3米，缓存速度上限0.1 m/s；图像与请求超时不变。最新一次独立整圈到终点882.418秒、进度137.649米、最小包络余量0.116米、零失效控制帧，缓存2帧后恢复当前观测。此入口仅接受仿真时间与模拟车辆几何；e4配置未启用。不要为实车直接打开此开关。
+**Milestone 3 的历史验收。** Highbay 当时使用可靠图像订阅，`runtime_cache.py`已接入仿真实时节点，以实测`/odom`补偿，最多1.5秒/0.3米，缓存速度上限0.1 m/s；图像与请求超时不变。最新一次独立整圈到终点882.418秒、进度137.649米、最小包络余量0.116米、零失效控制帧，缓存2帧后恢复当前观测。此入口仅接受仿真时间与模拟车辆几何；e4配置未启用。不要为实车直接打开此开关。
 
 **37–44秒案例（用户确认采集时按预定路线左转）：** 39.5秒ID34和43是同一白线的远近片段，原图中白漆连续。新物理身份层在片段拆分和检测器编号重置后仍保持对应。U形曲线不是单值x(y)，不能直接合并进旧的图像行排序。39.504秒，近段43假设为右边界得到约4.50米目标、PP左转0.146 rad；远段34按旧排序假设为左边界得到4.61米目标、PP右转0.153 rad。两者均可通过距离门槛，但方向相反，所以不能用距离或“同一条线”直接授权角色交接。这些是假设计算，不是车辆执行记录。
 
@@ -311,3 +311,9 @@ ros2 topic echo /sly/control/status --once
 - `WEIGHT_FAILURE`、`DYNAMIC_LIBRARY_MISSING`、`CUDA_UNAVAILABLE_CHECK_DRIVER_REPORT`：分别处理权重、动态库、CUDA可用性。结合 `nvidia_driver` 与 `torch` 的原始输出，不把 CUDA 不可用直接解释成没有 NVIDIA 硬件。
 
 笔记本临时 Ubuntu22.04/Humble + Torch1.13.1 CPU 测试不等同于 A4000 GPU 测试。实际车载 cu117 动态库与驱动仍要看现场报告。不得用未知硬件参数或关闭停车条件绕过部署问题。
+
+### 车道中断与许可
+
+以采集时间匹配同帧的请求、路径和车道状态。超过 0.5 秒时先查看 `lane_missing`、`observation_age_s`、`path_source` 及 `/sly/session/alive`。会话心跳、可开始驾驶的输入条件和操作员许可各有独立来源。输入恢复后检查三个不同采集帧的车道身份和共同路段几何。跟踪器重新编号时，车保持静止并显示 `LANE_IDENTITY_RECONFIRM_REQUIRED`。原编号和几何未能重新确认便进入 `WAIT_REAUTHORIZE`。若 20 秒届满，查看 `WAIT_REAUTHORIZE`、新鲜车速、空挡及稳定起步窗口。硬件故障或人工接管后的状态为 `STOPPED`。
+
+STOP 分支发布 `/sly/objects/stop_observations`，健康的空数组表示本帧无牌。辅助分支通过 `/sly/objects/branch_status` 报告运行状态。排查车端运动缓存时比较 `/sly/lane/cache_preview` 中的原始和补偿路径，核对同戳挡位、车速、方向盘弧度、车辆前轮映射与 IMU 轴向。观察输出中的 `motion_bound_verified` 表示是否加载了实测误差界。该节点从 `config/e4_pure_pursuit.yaml` 读取 `verified_cache_motion_bounds.speed_error_mps` 和 `verified_cache_motion_bounds.yaw_error_rps`。后者单位为弧度/秒。先用手柄采集包含直行、左弯和右弯的非零车速、前进挡、转角和可独立核对的偏航数据，确认方向、标定关系和误差上界。使用 Ouster IMU 交叉检查时，`verified_upright_imu_frame` 应与已核实轴向、竖直向上的消息坐标系一致。每次积分累计位置与航向误差，超出缓存预算即结束续行。

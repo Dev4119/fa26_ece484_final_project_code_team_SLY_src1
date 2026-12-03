@@ -14,7 +14,8 @@ class RuntimePathCache:
     def __init__(self, corridor, config):
         self.current=corridor; self.cfg=config
         self.feedback=deque(maxlen=200)
-        self.cache=FinitePathCache(config['wheelbase'])
+        self.cache=FinitePathCache(config['wheelbase'], max_age_s=config.get('cache_age_s',1.5),
+                                   max_travel_m=config.get('cache_distance_m',.3))
         self.hard_stop=False; self.established=False
 
     def reset(self):
@@ -103,8 +104,13 @@ class RuntimePathCache:
                     motion_error_bound_m=0.)
                 if self.near_conflict(result,points,camera):
                     raise ValueError('CACHE_NEAR_CONFLICT')
-            except ValueError:
-                self.cache.clear();self.hard_stop=True;raise
+            except ValueError as cache_error:
+                self.cache.clear()
+                if self.cfg.get('recover_support_loss') and str(cache_error)!='CACHE_NEAR_CONFLICT':
+                    self.current.latched=was_latched
+                else:
+                    self.hard_stop=True
+                raise
             # Only a successful, bounded fallback cancels the geometry latch.
             self.current.latched=was_latched
             return points,extra
