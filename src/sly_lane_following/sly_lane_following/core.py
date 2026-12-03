@@ -65,6 +65,8 @@ class LaneDetector:
         self.memory = {}
         self.observation_history = {}
         self.identity_lost = False
+        self.retired_roles = {}
+        self.reacquiring_ego = False
         self.fragment_links = {}
         self.role_seen_stamp = None
         self.previous_pair = None
@@ -773,6 +775,16 @@ class LaneDetector:
                 self.identity_lost=True
         self.gray_previous=gray
 
+    def begin_ego_reacquisition(self):
+        # Track numbers remain unique until detector.reset(). A lost lane does
+        # not license a continuously tracked stripe to reverse its last role.
+        self.retired_roles.update(self.roles)
+        self.roles.clear()
+        self.previous_pair = self.pending_pair = None
+        self.pending_count = 0
+        self.identity_lost = False
+        self.reacquiring_ego = True
+
     def select(self, candidates, width, height, anchor):
         pairs, rejected = [], []
         if self.identity_lost:
@@ -789,9 +801,11 @@ class LaneDetector:
                 reason = None
                 if np.any(widths < 20): reason = 'CROSSING_OR_THIN_PAIR'
                 elif widths[-1] < self.cfg['width_min'] or widths[-1] > width*self.cfg['width_max_fraction']: reason = 'WIDTH_INVALID'
-                elif not self.roles and not lx[-1]+self.cfg['anchor_margin'] < anchor < rx[-1]-self.cfg['anchor_margin']: reason = 'NOT_EGO_CORRIDOR'
+                elif (not self.roles or self.reacquiring_ego) and not lx[-1]+self.cfg['anchor_margin'] < anchor < rx[-1]-self.cfg['anchor_margin']: reason = 'NOT_EGO_CORRIDOR'
                 elif widths[0] > widths[-1]*1.25: reason = 'WIDTH_PERSPECTIVE_INCONSISTENT'
                 elif np.any(lx < -5) or np.any(rx > width+5): reason = 'OUTSIDE_IMAGE'
+                if self.retired_roles.get(left['id'])=='right' or self.retired_roles.get(right['id'])=='left':
+                    reason='BOUNDARY_ROLE_CONFLICT'
                 if reason is None and (self.roles.get(left['id']) == 'right' or self.roles.get(right['id']) == 'left'):
                     reason = 'BOUNDARY_ROLE_CONFLICT'
                 if reason is None and self.roles and left['id'] not in self.roles and right['id'] not in self.roles:

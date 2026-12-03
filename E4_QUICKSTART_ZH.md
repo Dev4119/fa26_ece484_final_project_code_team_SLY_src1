@@ -1,45 +1,81 @@
 # GEM07 实车操作
 
-## Milestone 4 · 等线起步与 STOP 停车
+## Milestone 4 · GEM07 四终端
 
-以下命令在 GEM07 本机执行。首次使用，先克隆 [个人公开仓库](https://github.com/learningintheworld/fa26_ece484_final_project_code_team_SLY) 到 `~/sly_public`。
+每个终端先执行 `cd ~/sly_public`。更新后执行一次 `git pull --ff-only && bash scripts/e4.sh build`。首次使用 GPU，先按下方“GPU 快速处理”验证两类模型。
 
-**终端一 · 更新、构建、开始录包**
+| 终端 | 执行命令 | 现场看什么 |
+|---|---|---|
+| 1 设备 | `bash scripts/e4.sh devices` | OAK、Ouster 和 PACMod 各话题的频率与消息年龄。已有发布者会显示 `REUSE`。可用 `devices camera ouster` 只启动指定驱动。 |
+| 2 感知与任务 | `bash scripts/e4.sh stack --model v3 --device cuda-private` | 显示配置、模型、设备、当前任务和首个未就绪原因。默认等线起步、终端许可，启动时保持未使能。 |
+| 3 手动录包 | `bash scripts/e4.sh record vision` | 自选开始时机，Ctrl+C 保存当前包。下一次录制会新建目录。 |
+| 4 驾驶许可 | `bash scripts/e4.sh enable --terminal` | 在驾驶位确认车辆静止、空挡、车道有效、前方可通行，且所选 LiDAR 模式已就绪。终端二显示 `AWAIT_OPERATOR` 后，在本机前台运行此命令，Ctrl+C 请求停车。 |
 
-```bash
-cd ~/sly_public && git pull --ff-only && bash scripts/e4.sh build
-bash scripts/e4.sh session --permit terminal
-```
+驾驶员须能踩刹车接管。许可终端断开或停更超过 0.35 秒会请求停车。也可在另一终端运行 `bash scripts/e4.sh stop`。车辆停稳、回空挡并禁用后，再结束终端二和终端一。实车两圈终点由操作员停车。
 
-会话自动开始录包并运行 OAK、Ouster、DBW 和感知。先退出其他主动适配器或官方手柄驾驶 demo。
+### 只用 LiDAR 测 STOP 牌距离
 
-**终端二 · 运行即请求使能，Ctrl+C 请求停车**
-
-```bash
-cd ~/sly_public && bash scripts/e4.sh enable --terminal
-```
-
-等终端一显示 `RECORDING`，驾驶员在驾驶位确认车辆静止、空挡、车道可见且前方净空，再执行这条命令。程序只请求一次使能，拒绝原因显示在终端二。使能成功后无需按键或手柄。要结束行驶，在**终端二**按 **Ctrl+C**。终端连接只能确认程序在运行。驾驶员须留在驾驶位，能随时踩刹车接管。
-
-本机前台终端通过独立连接与适配器通信；终端关闭或连接停更超过 0.35 秒会触发停车。这个时间是通信超时，实际停稳还有制动距离。需在另一终端请求停车时执行：
+在封闭、由驾驶员确认前方通行的 GEM07 试验中，终端 2 可直接运行：
 
 ```bash
-cd ~/sly_public && bash scripts/e4.sh stop
+bash scripts/e4.sh stack --model v3 --device cuda-private --lidar-mode stop-range
 ```
 
-保持终端一运行至车辆停稳、回空挡并禁用。STOP 牌前的任务停车可自动恢复；实车两圈终点由操作员停车。日志和分卷录包保存在 `results/e4/gem07_*/`。终端许可状态和停车原因记录在 `/sly/control/status`。只在隔离的仿真通信域回放控制话题。
+此模式用彩色画面找 STOP 牌，用 Ouster 点云量牌距。路面回波、路径内障碍和行人均不参与自动净空停车，由驾驶员观察并制动。连续看到近处红色 STOP 牌却取不到可靠牌距时，任务显示 `WAIT_STOP_RANGE` 并请求零速。Ouster 断流、人工接管和许可中断仍会停车。夜间将 `--model v3` 改为 `--model night`。终端 1、3、4 操作相同。
 
-### 选择模式
+省略 `--lidar-mode` 时采用 `clearance`，启用路径净空检查。所选模式可在终端 2 和 `model_manifest.json` 核对。
 
-| 用途 | 在项目根目录执行 |
+### 官方手柄驾驶，同时运行 SLY 感知
+车辆停稳后退出主动 `stack` 或 `session`，关闭已单独启动的 DBW 和 joy。在四个终端各自执行 `cd ~/sly_public`。
+
+**终端 1 · 官方手柄与 PACMod**
+
+```bash
+source /opt/ros/humble/setup.bash
+source "${SLY_DRIVER_WS:-$HOME/gem_ws}/install/setup.bash"
+export VEHICLE_NAME=e4
+ros2 launch basic_launch dbw_joystick.launch.py
+```
+
+**终端 2 · 前置相机与 LiDAR**
+
+```bash
+bash scripts/e4.sh devices camera ouster
+```
+
+**终端 3 · 车道、中心线、STOP 牌距、行人与锥桶**
+
+```bash
+bash scripts/e4.sh perception --model v3 --device cuda-private --diagnostics
+```
+
+夜间可选 `--model night`。已验证的车载 GPU 环境可用 `--device cuda-local`，CPU 采集可用 `--device cpu`。SLY 在此模式只发布感知结果，由官方手柄独占执行器。停车、换挡、使能均走官方手柄流程。模型加载成功且收到传感器和感知输出后，终端 3 显示 `INPUTS_FRESH`。
+
+**终端 4 · 按需开始和结束录包**
+
+```bash
+bash scripts/e4.sh record fusion --add /joy
+```
+
+Ctrl+C 结束当前录包。录包保存 OAK、Ouster、车道、检测、手柄输入，以及官方 PACMod 发布的速度、转向等命令和反馈。此次行驶由驾驶员控制，分析时按采集戳对齐手柄、实测反馈和 SLY 路径。
+
+### 模型、模式及录包
+
+- 夜间模型用 `stack --model night --device cuda-private`。已有车载环境通过预检时选 `--device cuda-local`。CPU 驻车观察用 `stack --observe --device cpu`，可加 `--model night`。
+- 给 `stack` 添加 `--diagnostics` 可记录压线估计、可观测范围、净空和时序。GEM07 使用 `--start-mode wait_lane`。Highbay 的无标线起步实验由仿真笔记本运行 `bash scripts/m4_highbay.sh debug_straight results/debug_start_01`，需要航向和里程计。
+- 三档录包均支持 `--add /话题`、`--exclude /话题`，可以重复。例如 `bash scripts/e4.sh record fusion --exclude /ouster/imu`。
+
+| 录包命令 | 内容 |
 |---|---|
-| 实车等线起步 | `bash scripts/e4.sh session --permit terminal`。默认 `--start-mode wait_lane`，取得稳定路径后起步。 |
-| 长按空格许可 | `bash scripts/e4.sh session --permit keyboard`，另开本机终端运行 `bash scripts/e4.sh enable --keyboard`，松手停车。 |
-| 使用原手柄许可 | `bash scripts/e4.sh session`，按住手柄按钮 4，在另一终端运行 `bash scripts/e4.sh enable`。 |
-| 驻车观察、录包 | `bash scripts/e4.sh session --observe --device cpu`。无需许可设备，无执行器命令发布者。Ctrl+C 结束录包。 |
-| Highbay 无标线调试起步 | 在仿真笔记本执行 `bash scripts/m4_highbay.sh debug_straight results/debug_start_01`，使用一个新的结果目录。最多试行 20 米，捕获车道后交接给 Pure Pursuit，再测试遇牌停车。 |
+| `bash scripts/e4.sh record lite` | 车道、中心线、控制、对象与牌距、任务状态、PACMod 命令和反馈 |
+| `bash scripts/e4.sh record vision` | lite 加原始 RGB、CameraInfo |
+| `bash scripts/e4.sh record fusion` | vision 加 Ouster 点云、可用 TF 和 Ouster IMU |
 
-GEM07 的 PACMod 车速只用于累计里程。实车当前缺少调试直行所需的实测航向和横向位移，选择 `--start-mode debug_straight` 会在启动任何车辆节点前报错。实车使用情况与 Highbay 两圈结果分别记录。
+终端三显示订阅、写入速率、剩余空间和保存位置，结束时显示实际消息数。磁盘余量降至 2 GiB 时单独结束录包。设备照常提供点云，终端二持续保存 `results/e4/gem07_*/events.jsonl`、配置和分节点日志。
+
+### 旧的一键会话
+
+仍可使用 `bash scripts/e4.sh session --permit terminal` 自动启动设备、感知、适配器和分卷录包，显示 `RECORDING` 后在另一终端执行 `enable --terminal`。使用一键会话时先结束同一 ROS 域中的独立 stack 和其他主动适配器。一键会话的录包就绪检查沿用旧行为。长按空格用 `session --permit keyboard` 搭配 `enable --keyboard`，手柄许可用 `session` 搭配 `enable`。
 
 ### CPU、夜间模型与 GPU 快速处理
 
@@ -51,15 +87,15 @@ GEM07 的 PACMod 车速只用于累计里程。实车当前缺少调试直行所
 bash scripts/e4.sh repair-gpu
 ```
 
-该命令从官方源下载 Torch 2.7.1、TorchVision 0.22.1 对应的 CUDA 12.8 wheels 和依赖，把 cuBLASLt 12、cuDNN 和 YOLO 装到用户目录下的独立环境。本次安装后约占 7 GiB；首次联网下载、解包还需临时空间，安装前可用 `df -h ~ /tmp` 查看用户目录和临时目录的可用空间。脚本同时验证 ROS 接口、v3 和 night 的 GPU 前向、NMS、两份 YOLO 和 ROI。看到 **`GEM07_GPU_READY`** 后，终端一使用：
+该命令从官方源下载 Torch 2.7.1、TorchVision 0.22.1 对应的 CUDA 12.8 wheels 和依赖，把 cuBLASLt 12、cuDNN 和 YOLO 装到用户目录下的独立环境。本次安装后约占 7 GiB；首次联网下载、解包还需临时空间，安装前可用 `df -h ~ /tmp` 查看用户目录和临时目录的可用空间。脚本同时验证 ROS 接口、v3 和 night 的 GPU 前向、NMS、两份 YOLO 和 ROI。看到 **`GEM07_GPU_READY`** 后，终端二使用：
 
 ```bash
-bash scripts/e4.sh session --permit terminal --device cuda-private
+bash scripts/e4.sh stack --device cuda-private
 ```
 
-终端二仍用 `enable --terminal`。可先用 `session --observe --device cuda-private` 检查实际帧率和延迟，夜间模型再加 `--model night`。重新检查已安装的环境用 `diagnose-session --device cuda-private`。修复日志默认在 `~/.local/share/sly-gem07/cu128-py310/repair.log`；设置了 `XDG_DATA_HOME` 或 `SLY_GPU_ENV` 时以脚本打印的路径为准。传感器与 PACMod 继续使用车载环境。
+终端四使用 `enable --terminal`。可先用 `stack --observe --device cuda-private` 检查实际帧率和延迟，夜间模型再加 `--model night`。重新检查已安装的环境用 `diagnose-session --device cuda-private`。修复日志默认在 `~/.local/share/sly-gem07/cu128-py310/repair.log`；设置了 `XDG_DATA_HOME` 或 `SLY_GPU_ENV` 时以脚本打印的路径为准。传感器与 PACMod 继续使用车载环境。
 
-上次 A4000 能被枚举，Torch 报告 cu117，但实车 GPU 前向请求了 12 版库。现有日志无法确定具体请求方。不要把 11 版库软链接为 12 版。若报驱动无法访问，用户目录的库无法修复系统驱动；保留日志交给车辆管理员。CPU 观察仍用 `bash scripts/e4.sh session --observe --device cpu --model night`。[PyTorch 官方版本组合](https://pytorch.org/get-started/previous-versions/)
+上次 A4000 能被枚举，Torch 报告 cu117，但实车 GPU 前向请求了 12 版库。现有日志无法确定具体请求方。不要把 11 版库软链接为 12 版。若报驱动无法访问，用户目录的库无法修复系统驱动；保留日志交给车辆管理员。CPU 观察仍用 `bash scripts/e4.sh stack --observe --device cpu --model night`。[PyTorch 官方版本组合](https://pytorch.org/get-started/previous-versions/)
 
 车载 Python 3.10 需要 `torch`、`torchvision`、`ultralytics`（项目验证版本 8.3.203）、`cv_bridge` 和 `pacmod2_msgs`。已有解释器可用 `SLY_PYTHON` 指定，官方工作区默认为 `~/gem_ws`。配置与故障定位见 [GEM07 配置](src/sly_lane_following/config/e4_gem07.yaml) 和 [排障指南](E4_AI_HANDOFF_ZH.md)。
 
@@ -397,7 +433,7 @@ GNSS话题按车载配置发布，正则允许命名空间前缀；没有发布�
 
 ### 可选：官方手柄驾驶（替代SLY主动控制）
 
-只在车辆停稳并按助教规程退出SLY主动控制后切换。先结束SLY适配器、独立DBW与独立joy节点，再在已加载环境的新终端运行：
+需要同时运行两套感知网络、中心线和录包时，使用上方四终端手柄流程。只在车辆停稳并按助教规程退出SLY主动控制后切换。先结束SLY适配器、独立DBW与独立joy节点，再在已加载环境的新终端运行：
 
 ```bash
 ros2 launch basic_launch dbw_joystick.launch.py

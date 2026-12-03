@@ -1,4 +1,5 @@
 """Highbay-only traffic behavior. All positions in metres; positive y is left."""
+from typing import Optional
 from dataclasses import dataclass
 import math
 from statistics import median
@@ -25,6 +26,8 @@ class Lane:
     metric: str
     mode: str
     path: tuple              # sequence of (x, y), rear-axle frame
+
+    epoch: Optional[str] = None  # changes when both historical identities are lost
 
     def error(self):
         if not all(math.isfinite(v) for v in (self.speed, self.steer, self.stamp)):
@@ -88,13 +91,27 @@ def sign_station(path, forward, lateral, rear=REAR, front=FRONT):
 class HighbayMission:
     """One authorization per trial; motion/clock faults never automatically rearm."""
     def __init__(self, mode='wait_lane', budget=20., *, profile='commissioning', front=FRONT, rear=REAR,
-                 max_speed=.2, adaptive=False, sign_to_line=0., zero_speed_tolerance=1e-6):
+                 max_speed=.2, adaptive=False, sign_to_line=0., zero_speed_tolerance=1e-6, recover_lane=False, lidar_mode="clearance"):
         if mode not in ('wait_lane', 'debug_straight') or not .5 <= budget <= 20:
             raise ValueError('Invalid Highbay start mode or travel budget')
         if profile not in ('commissioning','marked_lap') or (profile=='marked_lap' and mode!='wait_lane'):
             raise ValueError('Marked-lap operation requires wait_lane')
         if not all(math.isfinite(v) for v in (front,rear,max_speed,sign_to_line)) or not .05<=max_speed<=1.:
             raise ValueError('Invalid traffic geometry or speed limit')
+        if lidar_mode not in ('clearance', 'stop-range') or (lidar_mode == 'stop-range' and profile != 'marked_lap'):
+            raise ValueError('Invalid LiDAR mission mode')
+        self.lidar_mode = lidar_mode
+        self.range_wait = False
+        self.range_misses = 0
+        self.recover_lane = recover_lane
+        self.wait_lane_recovery = False
+        self.recovery_epoch = None
+        self.recovery_count = 0
+        self.recovery_first = None
+        self.scan_without_path = False
+        self.scan_path_stamp = None
+        self.zero_pending = None
+        self.zero_pending_since = None
         self.zero_speed_tolerance=zero_speed_tolerance
         self.stop_zero_speed=None
         self.hold_duration=0.
@@ -141,8 +158,32 @@ class HighbayMission:
             else:
                 self.travel += step
         self.pose, self.odom_stamp, self.speed = (x, y, yaw), stamp, speed
+        if self.wait_lane_recovery and abs(speed)>=.05:
+            self.still_since=self.stop_zero_speed=None
+            self.hold_duration=0.
 
-    def scan(self, stamp, clearance, obstacle=None):
+    def begin_lane_wait(self):
+        self.wait_lane_recovery = True
+        self.recovery_count = 0
+        self.recovery_first = None
+        self.out_speed = self.out_steer = 0.
+        if self.smoother:
+            self.smoother.reset()
+        self.state, self.reason = 'WAIT_LANE_RECOVERY','WAIT_CURRENT_OBSERVATION'
+
+    def pending_zero(self, stamp, now):
+        if not self.recover_lane:
+            self.stop('LANE_STOP_REQUEST')
+            return
+        if self.lane and stamp <= self.lane.stamp:
+            return
+        self.begin_lane_wait()
+        if self.zero_pending is None:
+            self.zero_pending, self.zero_pending_since = stamp,now
+        elif stamp != self.zero_pending:
+            self.stop('INCOMPLETE_ZERO_LANE_FRAME')
+
+    def scan(self, stamp, clearance, obstacle=None, *, missing_path=False, path_stamp=None):
         if stamp < self.scan_stamp:
             if self.armed:
                 self.stop('SCAN_TIME_REVERSED')
@@ -156,6 +197,8 @@ class HighbayMission:
                                           else min(self.near_obstacle_station, station))
         if clearance is not None and self.near_obstacle_station is not None:
             clearance = min(clearance, self.near_obstacle_station-self.travel)
+        self.scan_without_path = missing_path
+        self.scan_path_stamp = path_stamp
         self.scan_stamp, self.clearance, self.scan_obstacle = stamp, clearance, obstacle
         if self.armed and self._clearance_fault():
             self.stop(self._clearance_fault())
@@ -163,20 +206,53 @@ class HighbayMission:
     def observe_lane(self, lane):
         if self.lane and lane.stamp <= self.lane.stamp:
             return
+        if self.zero_pending is not None:
+            if lane.stamp > self.zero_pending:
+                self.stop('INCOMPLETE_ZERO_LANE_FRAME')
+            if lane.stamp >= self.zero_pending:
+                self.zero_pending = self.zero_pending_since = None
         self.lane = lane
         err = lane.error()
+        if self.armed and self.recover_lane and self.handoff:
+            from .observed_corridor import SUPPORT_FAILURES
+            # A one-frame RGB alignment disagreement withholds a target.
+            # Explicit near conflicts and observed obstacles retain their faults.
+            if err in ('NO_START_PATH', 'CENTER_TEMPORAL_DISAGREEMENT') or err in SUPPORT_FAILURES:
+                self.begin_lane_wait()
+                return
+            if not err and lane.epoch != self.recovery_epoch:
+                self.stop('LANE_IDENTITY_RECONFIRM_REQUIRED')
+                return
+            if not err and self.wait_lane_recovery:
+                if lane.epoch is None:
+                    self.stop('LANE_IDENTITY_RECONFIRM_REQUIRED')
+                    return
+                if lane.mode == 'predicted_cached_path':
+                    self.begin_lane_wait()
+                else:
+                    self.recovery_count += 1
+                    if self.recovery_first is None:
+                        self.recovery_first = lane.stamp
         if err and self.armed and (self.handoff or err != 'NO_START_PATH'):
             self.stop(err)
         self.lane_count = self.lane_count+1 if not err and lane.aligned() else 0
 
-    def objects(self, stamp, signs, travel_at_image):
+    def objects(self, stamp, signs, travel_at_image, *, near_sign_unranged=False):
         """Input signs: (base forward, base left, independent LiDAR stamp in s)."""
         if stamp <= self.objects_stamp:
             return
+        consecutive = stamp - self.objects_stamp <= MAX_AGE
         self.objects_stamp = stamp
         if self.served_station is not None and self.travel > self.served_station + 2.:
             self.served_station = None
-        if not self.armed or travel_at_image is None or self.served_station is not None:
+        if self.lidar_mode == 'stop-range' and self.served_station is None and self.event_station is None:
+            if near_sign_unranged:
+                self.range_misses = self.range_misses + 1 if consecutive else 1
+                if self.range_misses >= 3:
+                    self.range_wait = True
+            else:
+                self.range_misses = 0
+        if (self.range_wait and near_sign_unranged) or travel_at_image is None or self.served_station is not None or (not self.armed and not self.range_wait):
             self.sightings.clear()
             return
         if self.lane is None or abs(self.lane.stamp-stamp) > MAX_AGE:
@@ -208,14 +284,20 @@ class HighbayMission:
         self.sightings.append(station)
         if len(self.sightings) >= 3:
             self.event_station = median(self.sightings)
+            self.range_wait = False
+            self.range_misses = 0
             self.sightings.clear()
 
     def _clearance_fault(self):
+        if self.lidar_mode == 'stop-range':
+            return ''  # scan freshness is still required by health()
         threshold = .35 + abs(self.speed)*.5 + self.speed**2/(2*.35)
         if self.scan_obstacle is not None and 0 <= self.scan_obstacle <= threshold:
             return 'OBSTACLE_IN_STOPPING_SPACE'
         if self.near_obstacle_station is not None and self.near_obstacle_station-self.travel <= threshold:
             return 'OBSTACLE_IN_STOPPING_SPACE'
+        if self.wait_lane_recovery and self.scan_without_path and self.clearance is None:
+            return ''
         if self.clearance is None or not math.isfinite(self.clearance):
             return 'UNCONFIRMED_FORWARD_SPACE'
         if self.clearance <= threshold:
@@ -228,6 +310,8 @@ class HighbayMission:
                             ('LANE', self.lane.stamp if self.lane else -math.inf)):
             if not -.05 <= now-stamp <= MAX_AGE:
                 return 'STALE_'+name
+        if self.zero_pending_since is not None and now-self.zero_pending_since>MAX_AGE:
+            return 'INCOMPLETE_ZERO_LANE_FRAME'
         return self._clearance_fault()
 
     def arm(self, now):
@@ -236,6 +320,8 @@ class HighbayMission:
         if self.used:
             return False, 'RESTART_TRIAL_REQUIRED'
         fault = self.health(now)
+        if self.range_wait:
+            return False, 'STOP_RANGE_REQUIRED'
         if fault or abs(self.speed) >= .05:
             return False, fault or 'VEHICLE_MOVING'
         err = self.lane.error()
@@ -265,6 +351,21 @@ class HighbayMission:
             return 0., 0.
         if not self.handoff and self.lane_count >= 3:
             self.handoff = True
+            self.recovery_epoch = self.lane.epoch
+        if self.wait_lane_recovery:
+            clear_for_new_path = (self.recovery_first is not None and self.scan_path_stamp is not None
+                                  and self.scan_path_stamp >= self.recovery_first and not self.scan_without_path
+                                  and self.clearance is not None and not self._clearance_fault())
+            if self.recovery_count < 3 or self.zero_pending is not None or (self.lidar_mode == 'clearance' and not clear_for_new_path):
+                self.state,self.reason = 'WAIT_LANE_RECOVERY', ('WAIT_PATH_AND_FRESH_CLEARANCE' if self.lidar_mode == 'clearance' else 'WAIT_CURRENT_OBSERVATION')
+                return 0.,0.
+            self.wait_lane_recovery = False
+        if self.range_wait:
+            self.state, self.reason = 'WAIT_STOP_RANGE', 'STOP_RANGE_REQUIRED'
+            self.out_speed = self.out_steer = 0.
+            if self.smoother:
+                self.smoother.reset()
+            return 0., 0.
         lane = self.lane
         self.reason = ''
         if self.handoff:

@@ -1,6 +1,22 @@
 # GEM e4 实车排障交接：供网页版 ChatGPT 使用
 
-## GEM07 会话排障
+## GEM07 四终端排障
+
+确认操作员使用的是独立 `devices / stack / record / enable --terminal`，还是自动录包的旧 `session`。两者的就绪话题不同。
+
+| 首个表现 | 核查位置 |
+|---|---|
+| `NO_DATA` / `STALE` | 终端一显示各话题的源时间年龄和接收频率。查对应设备日志、通信域、传感器时钟。`REUSE` 仅说明已有发布者。 |
+| `MODEL_NOT_READY` | 终端二的 `model_manifest.json`、`vision.log`、`objects.log`。用相同 `--device` 和 `--model` 执行 `diagnose-session`。 |
+| 无法使能 | `events.jsonl` 的 `readiness` 和 `/sly/control/status`。独立 stack 使用 `/sly/session/ready`，`INPUTS_FRESH` 表示消息和模型可用。`AWAIT_OPERATOR` 才表示可以请求许可。检查车道、所选 LiDAR 模式、空挡和车速。 |
+| 行驶中停止 | 按出现时间找首个 `STOPPED`。提供适配器日志、终端四回复，以及故障前后有效的路径、点云、PACMod 反馈。压线诊断启用时查看 `/sly/lane/footprint_status`；车身附近无观测支持时输出未知。开启诊断时，`diagnostics.jsonl` 每个来源每秒采样一次，原因变化时立即写入。 |
+| 录包停止或缺话题 | 提供单次 `results/e4/record_*/bag/metadata.yaml` 和终端三输出。磁盘保护只结束新入口的手动录制。各档实际消息数随现场发布情况而变。 |
+
+### 先核对 LiDAR 模式
+
+GEM07 的 `model_manifest.json` 和控制状态中的 `lidar_mode` 记录本次选择。`clearance` 要求路径前方的点云支持。`stop-range` 只测 STOP 牌距离，路面缺点不影响起步。此时 `WAIT_STOP_RANGE` 表示连续出现近处红牌但缺少可靠牌距，检查 STOP 框、牌面红色比例、配对扫描时间和独立有效扫描。`INVALID_RANGE_SCAN` 表示点云坐标系、字段或有效回波不合要求，`STALE_SCAN` 表示采集时间过期。核对 `events.jsonl` 中首个原因。驾驶员承担通行与障碍判断。
+
+## 旧一键会话排障
 
 标线赛道入口为 `bash scripts/e4.sh session`；准备完成后另开终端执行 `bash scripts/e4.sh enable`。终端启动即使能用 `session --permit terminal` 和 `enable --terminal`，后者 Ctrl+C 请求停车。查 `OPERATOR_STOP` 或 `TERMINAL_LOST`。长按空格模式用 `session --permit keyboard` 搭配 `enable --keyboard`，在本机交互终端持续按住空格。驻车观察用 `session --observe`。正常结束调用 `bash scripts/e4.sh stop`。两条命令应在 `~/sly_public` 下执行。先确认操作员使用的是新会话还是下文旧的 `drive`，它们的配置不同。
 

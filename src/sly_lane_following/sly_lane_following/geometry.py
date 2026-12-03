@@ -332,6 +332,9 @@ class VisualPurePursuit:
         if config.get('quality_width_history',False):
             from .real_corridor import QualityCorridor
             corridor_type=QualityCorridor
+        if config.get('observed_lane_handoff',False):
+            from .observed_corridor import ObservedCorridor
+            corridor_type=ObservedCorridor
         self.corridor=corridor_type(config,self.projector) if config.get('allow_single_boundary',False) else None
         if config['wheelbase'] <= 0 or config['lookahead_m'] <= 0:
             raise ValueError('INVALID_VEHICLE_GEOMETRY')

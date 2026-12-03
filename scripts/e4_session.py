@@ -21,12 +21,10 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from std_msgs.msg import Header, String
 from std_srvs.srv import SetBool
+from e4_streams import DRIVERS, PAC_CMDS, PAC_REPORTS, SENSORS, StreamMonitor, TYPES
 
 ROOT=Path(__file__).resolve().parents[1]
 CONFIG=ROOT/'src/sly_lane_following/config'
-PAC_REPORTS=['/pacmod/'+k+'_rpt' for k in ('vehicle_speed','global','steering','brake','shift')]
-PAC_CMDS=['/pacmod/'+k+'_cmd' for k in ('global','steering','accel','brake','shift')]
-SENSORS=['/oak/rgb/image_raw','/oak/rgb/camera_info','/ouster/points',*PAC_REPORTS]
 PERMIT_TOPIC='/sly/operator/key_permission'
 TOPICS=SENSORS+['/tf','/tf_static','/sly/lane/status','/sly/lane/local_path','/sly/control/request',
                 '/sly/objects/observations','/sly/objects/raw_candidates','/sly/objects/timing','/sly/objects/model_status',
@@ -56,15 +54,12 @@ def model_settings():
 def process_specs(session):
     """Existing sensor drivers may be shared. The session owns both RGB consumers and the adapter."""
     commands={}
-    for name,topic,cmd in (
-            ('camera',SENSORS[0],['ros2','launch','depthai_ros_driver','rgbd_pcl.launch.py','parent_frame:=oak_link']),
-            ('ouster','/ouster/points',['ros2','launch','basic_launch','ouster_driver.launch.py']),
-            ('dbw','/pacmod/global_rpt',['ros2','launch','basic_launch','dbw_only.launch.py']),
-            ('joy','/joy',['ros2','run','joy','joy_node'])):
-        if name=='joy' and (session.observe or session.permit!='joy'):
-            continue
-        if not session.count_publishers(topic):
-            commands[name]=cmd
+    if not session.separate and not getattr(session,'perception_only',False):
+        for name,(topics,cmd) in DRIVERS.items():
+            if not any(session.count_publishers(t) for t in topics):
+                commands[name]=cmd
+        if session.permit=='joy' and not session.observe and not session.count_publishers('/joy'):
+            commands['joy']=['ros2','run','joy','joy_node']
     device,model,stop_weights,road_weights=model_settings()
     import yaml
     cfg=yaml.safe_load((CONFIG/('real_enet_night.yaml' if model=='night' else 'real_enet.yaml')).read_text())
@@ -80,7 +75,8 @@ def process_specs(session):
                        check=True,timeout=90)
     commands['vision']=module('node',use_sim_time='false',reliable_input='false',config=snapshot,
                               control_config=CONFIG/'e4_pure_pursuit.yaml',image_topic=SENSORS[0],
-                              camera_info_topic=SENSORS[1])
+                              camera_info_topic=SENSORS[1],perception_only=str(getattr(session,'perception_only',False)).lower(),
+                              footprint_diagnostics=str(session.separate and session.diagnostics).lower())
     commands['objects']=module('m4_objects',platform='e4',device=device,weights=stop_weights,
                                road_user_weights=road_weights)
     for name in ('vision','objects'):
@@ -89,8 +85,15 @@ def process_specs(session):
 
 
 class Session(Node):
-    def __init__(self,out,split_bytes=SPLIT_BYTES,*,permit='joy',observe=False,local_cuda=False,private_cuda=False):
-        super().__init__('sly_e4_session')
+    def __init__(self,out,split_bytes=SPLIT_BYTES,*,permit='joy',observe=False,local_cuda=False,private_cuda=False,
+                 separate=False,diagnostics=True,perception_only=False,lidar_mode='clearance'):
+        super().__init__('sly_manual_perception' if perception_only else 'sly_e4_session')
+        self.perception_only=perception_only
+        self.lidar_mode=lidar_mode
+        self.separate=separate
+        self.diagnostics=diagnostics
+        watched=([*SENSORS[:3],'/sly/lane/status','/sly/objects/observations'] if perception_only else TYPES)
+        self.streams=StreamMonitor(self, watched) if separate else None
         self.permit=permit
         self.observe=observe
         self.local_cuda=local_cuda
@@ -109,11 +112,32 @@ class Session(Node):
         self.request_stop=False
         self.fault_at=None
         self.bag=out/'bag'
-        self.ready=self.create_publisher(Header,'/sly/session/recording',2)
-        self.create_subscription(DiagnosticArray,'/sly/control/status',self.on_status,10)
+        if not perception_only:
+            self.ready=self.create_publisher(Header,'/sly/session/ready' if separate else '/sly/session/recording',2)
+            self.create_subscription(DiagnosticArray,'/sly/control/status',self.on_status,10)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL,reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(String,'/sly/objects/model_status',self.on_models,qos)
-        self.cli=self.create_client(SetBool,'/sly/control/enable')
+        self.diagnostic_file = None
+        self.diagnostic_last = {}
+        if separate and diagnostics:
+            self.diagnostic_file = (out/'diagnostics.jsonl').open('x', buffering=1)
+            self.files.append(self.diagnostic_file)
+            self.create_subscription(DiagnosticArray,'/sly/lane/footprint_status',self.store_diagnostic,5)
+            self.create_subscription(DiagnosticArray,'/sly/objects/timing',self.store_diagnostic,5)
+        self.cli=None if perception_only else self.create_client(SetBool,'/sly/control/enable')
+
+    def store_diagnostic(self,msg):
+        if self.diagnostic_file is None:
+            return
+        for row in msg.status:
+            stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
+            last=self.diagnostic_last.get(row.name)
+            if last and 0<=stamp-last[0]<1. and last[1]==row.message:
+                continue
+            self.diagnostic_last[row.name]=(stamp,row.message)
+            sample=dict(source_s=stamp,source=row.name,reason=row.message,
+                        fields={item.key:item.value for item in row.values})
+            self.diagnostic_file.write(json.dumps(sample)+'\n')
 
     def on_models(self,msg):
         try:
@@ -124,9 +148,14 @@ class Session(Node):
             self.model_ready=False
 
     def on_status(self,msg):
+        self.store_diagnostic(msg)
         for s in msg.status:
             if s.name=='sly/control':
+                old=(self.status.get('state'),self.status.get('reason'),self.status.get('readiness_reason'))
                 self.status={p.key:p.value for p in s.values}
+                current=(self.status.get('state'),self.status.get('reason'),self.status.get('readiness_reason'))
+                if self.separate and current!=old:
+                    self.log_event('TASK_STATE',dict(zip(('state','reason','readiness'),current)))
                 if self.status.get('state')=='STOPPED' and self.fault_at is None:
                     self.log_event('STOPPED',self.status.get('reason'))
                     self.fault_at=time.monotonic()
@@ -150,21 +179,29 @@ class Session(Node):
         self.expected_models=manifest['identity']
         (self.out/'model_manifest.json').write_text(json.dumps(
             dict(device=device,lane_model=model,local_cuda=self.local_cuda,inference_python=self.inference_python,permit=self.permit,
-                 observe=self.observe,start_mode='wait_lane',**manifest),indent=2)+'\n')
-        if shutil.disk_usage(self.out).free<=FREE_RESERVE_BYTES:
+                 observe=self.observe,lidar_mode=self.lidar_mode,perception_only=self.perception_only,start_mode='wait_lane',separate=self.separate,diagnostics=self.diagnostics,
+                 hardware_config=str(CONFIG/'e4_gem07.yaml'),**manifest),indent=2)+'\n')
+        if not self.separate and shutil.disk_usage(self.out).free<=FREE_RESERVE_BYTES:
             raise RuntimeError('INSUFFICIENT_DISK_SPACE')
-        self.launch('recorder',['ros2','bag','record','-s','sqlite3','--max-bag-size',str(self.split_bytes),
+        if not self.separate:
+            self.launch('recorder',['ros2','bag','record','-s','sqlite3','--max-bag-size',str(self.split_bytes),
                                 '-o',str(self.bag),*TOPICS,*self.permit_topics])
         deadline=time.monotonic()+1.
         while time.monotonic()<deadline:
             rclpy.spin_once(self,timeout_sec=.05)
-        if any(self.count_publishers(t) for t in [*PAC_CMDS,'/sly/control/status','/sly/lane/status','/sly/objects/observations']):
+        exclusive=['/sly/control/status','/sly/control/request','/sly/lane/status','/sly/objects/observations']
+        if not self.perception_only:
+            exclusive.extend(PAC_CMDS)
+        if any(self.count_publishers(t) for t in exclusive):
             raise RuntimeError('COMPETING_ADAPTER_OR_PACMOD_COMMAND_PUBLISHERS')
         for name,cmd in build_commands(self).items():
             self.launch(name,cmd)
-        self.launch('adapter',module('m4_adapter',platform='e4',mission_profile='marked_lap',start_mode='wait_lane',
+        if self.perception_only:
+            return
+        self.launch('adapter',module('m4_adapter',platform='e4',lidar_mode=self.lidar_mode,mission_profile='marked_lap',start_mode='wait_lane',
                                      dry_run=str(self.observe).lower(),operator_input=self.permit,
-                                     hardware_config=CONFIG/'e4_gem07.yaml',diagnostics='true',
+                                     hardware_config=CONFIG/'e4_gem07.yaml',diagnostics=str(self.diagnostics).lower(),
+                                     independent_recorder=str(self.separate).lower(),
                                      **({'keyboard_session': self.permit_id} if self.permit_id else {})))
 
     def recording_ready(self):
@@ -179,6 +216,7 @@ class Session(Node):
 
     def monitor(self):
         previous=False
+        last_blocker=None
         next_check=0.
         while rclpy.ok() and not self.request_stop:
             rclpy.spin_once(self,timeout_sec=.04)
@@ -191,13 +229,23 @@ class Session(Node):
             for name,p in self.processes.items():
                 if p.poll() is not None:
                     raise RuntimeError(f'CHILD_EXIT {name} {p.returncode}')
-            if shutil.disk_usage(self.out).free<=FREE_RESERVE_BYTES:
+            if not self.separate and shutil.disk_usage(self.out).free<=FREE_RESERVE_BYTES:
                 raise RuntimeError('DISK_RESERVE_REACHED')
-            if self.fault_at is None and self.recording_ready():
+            if self.separate:
+                blocker='MODEL_NOT_READY' if not self.model_ready else self.streams.first_failure()
+                if blocker!=last_blocker:
+                    self.log_event('INPUT_NOT_READY' if blocker else 'INPUTS_FRESH', blocker or 'GEM07')
+                    last_blocker=blocker
+                inputs_ready=not blocker
+            else:
+                inputs_ready=self.recording_ready()
+            if self.perception_only:
+                continue
+            if self.fault_at is None and inputs_ready:
                 h=Header(frame_id='GEM07')
                 h.stamp=self.get_clock().now().to_msg()
                 self.ready.publish(h)
-                if not previous:
+                if not previous and not self.separate:
                     self.log_event('RECORDING','Observation only.' if self.observe else 'Sensor and perception subscriptions established. Enable is manual.')
                 previous=True
             else:
@@ -236,12 +284,13 @@ def main(args):
     out=Path(os.environ.get('SLY_SESSION_DIR',str(ROOT/'results/e4')))/('gem07_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     out.mkdir(parents=True)
     session=Session(out,permit=args.permit,observe=args.observe,local_cuda=args.device=='cuda-local',
-                    private_cuda=args.device=='cuda-private')
+                    private_cuda=args.device=='cuda-private',separate=args.stack or args.perception_only,
+                    diagnostics=args.diagnostics or not (args.stack or args.perception_only),perception_only=args.perception_only,lidar_mode=args.lidar_mode)
     def finish(signum,frame):
         session.request_stop=True
     signal.signal(signal.SIGINT,finish)
     signal.signal(signal.SIGTERM,finish)
-    print('GEM07', 'observe' if args.observe else args.permit, args.start_mode,args.model,args.device,out,flush=True)
+    print('GEM07', CONFIG/'e4_gem07.yaml', 'observe' if args.observe else args.permit, args.start_mode,args.model,args.device,'LiDAR:',args.lidar_mode,out,flush=True)
     try:
         session.start()
         session.monitor()
@@ -303,13 +352,27 @@ def preflight():
 
 def parse_args():
     parser=argparse.ArgumentParser(description='GEM07 marked-lane session and model preflight.')
+    parser.add_argument('--perception-only',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--lidar-mode', choices=('clearance','stop-range'), default='clearance',
+                        help='stop-range uses LiDAR for STOP ranging only on a supervised marked course')
+    parser.add_argument('--stack',action='store_true',help=argparse.SUPPRESS)
+    parser.add_argument('--diagnostics',action='store_true',help='log scan timing and lane-footprint diagnostics')
     parser.add_argument('--preflight',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--observe',action='store_true',help='record and infer without actuator publishers')
-    parser.add_argument('--permit',choices=('joy','keyboard','terminal'),default='joy')
+    parser.add_argument('--permit',choices=('joy','keyboard','terminal'))
     parser.add_argument('--start-mode',choices=('wait_lane','debug_straight'),default='wait_lane')
     parser.add_argument('--device',choices=('cuda','cuda-local','cuda-private','cpu'),default=os.getenv('SLY_VISION_DEVICE','cuda'))
     parser.add_argument('--model',choices=('v3','night'),default=os.getenv('SLY_LANE_MODEL','v3'))
     args=parser.parse_args()
+    if args.perception_only:
+        if args.permit or args.stack or args.preflight:
+            parser.error('perception runs only the lane and object nodes')
+        args.observe=True
+    args.permit=args.permit or ('terminal' if args.stack else 'joy')
+    if args.stack and args.permit!='terminal':
+        parser.error('stack uses terminal permission. Use session for joystick or keyboard permission.')
+    if args.stack and args.device=='cpu' and not args.observe:
+        parser.error('CPU observation requires --observe.')
     if args.start_mode=='debug_straight':
         parser.error('GEM07 lacks measured heading for debug_straight. In Highbay use: bash scripts/m4_highbay.sh debug_straight results/debug_start_01')
     if args.device not in ('cuda','cuda-local','cuda-private','cpu') or args.model not in ('v3','night'):

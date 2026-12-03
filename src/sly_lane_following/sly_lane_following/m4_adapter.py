@@ -64,14 +64,17 @@ class HighbayAdapter(Adapter):
         mode = self.get_parameter('start_mode').value
         budget = self.declare_parameter('debug_distance_m', 20.).value
         self.diagnostics = self.declare_parameter('diagnostics', False).value
+        lidar_mode = self.declare_parameter('lidar_mode', 'clearance').value
+        if lidar_mode == 'stop-range' and self.platform != 'e4':
+            raise ValueError('STOP-only ranging is a GEM07 marked-course profile')
         geometry={}
         if self.platform=='e4':
-            geometry=dict(front=float(self.cfg.get('front_from_base_m',1.835)),
+            geometry=dict(recover_lane=self.profile=='marked_lap',front=float(self.cfg.get('front_from_base_m',1.835)),
                           rear=float(self.cfg.get('rear_axle_to_base_m',1.2904)),
                           sign_to_line=float(self.cfg.get('sign_to_line_m',0.)),zero_speed_tolerance=0.)
         self.mission = HighbayMission(mode, budget, profile=self.profile,
                                       max_speed=1. if self.adaptive else self.cfg.get('max_speed',.2),
-                                      adaptive=self.adaptive, **geometry)
+                                      adaptive=self.adaptive, lidar_mode=lidar_mode, **geometry)
         self.terminal_link=None
         if self.platform=='e4' and self.operator_input=='terminal' and not self.dry:
             from .terminal_permit import TerminalLink
@@ -80,8 +83,9 @@ class HighbayAdapter(Adapter):
         self.scan_audit={}
         self.cloud_processing_ms=None
         self.session_stamp=-math.inf
+        self.separate=self.declare_parameter('independent_recorder',False).value
         if self.platform=='e4':
-            self.create_subscription(Header,'/sly/session/recording',self.on_session,5)
+            self.create_subscription(Header,'/sly/session/ready' if self.separate else '/sly/session/recording',self.on_session,5)
         self.frames = {}
         self.travel_history = deque(maxlen=250)
         self.create_subscription(Path, '/sly/lane/local_path', self.on_path, 10)
@@ -111,7 +115,8 @@ class HighbayAdapter(Adapter):
         row = self.frames.setdefault(stamp, {})
         row[key] = value
         if all(k in row for k in ('cmd','status','path')):
-            lane = Lane(stamp*1e-9, *row['cmd'], *row['status'], row['path'])
+            vision,metric,mode,epoch = row['status']
+            lane = Lane(stamp*1e-9, *row['cmd'], vision,metric,mode,row['path'],epoch)
             self.remember_timing('lane',lane.stamp)
             self.mission.observe_lane(lane)
             self.frames = {s: r for s,r in self.frames.items() if s > stamp}
@@ -144,7 +149,8 @@ class HighbayAdapter(Adapter):
         if self.platform=='e4' and self.mission.armed and (msg.drive.speed>self.gate.max_speed+1e-6 or abs(msg.drive.steering_angle)>self.gate.max_steering+1e-6):
             self.mission.stop('COMMAND_LIMIT')
         if self.mission.armed and self.mission.handoff and msg.drive.speed <= 0:
-            self.mission.stop('LANE_STOP_REQUEST')
+            stamp = (msg.header.stamp.sec*1000000000+msg.header.stamp.nanosec)*1e-9
+            self.mission.pending_zero(stamp,self.now())
         self.add_lane(msg.header, 'cmd', (msg.drive.speed, msg.drive.steering_angle))
 
     def on_path(self, msg):
@@ -157,7 +163,8 @@ class HighbayAdapter(Adapter):
         if vision and metric:
             fields = {kv.key:kv.value for kv in vision.values}
             self.add_lane(msg.header, 'status', (vision.message, metric.message,
-                                                 fields.get('observation_mode', 'invalid')))
+                                                 fields.get('observation_mode', 'invalid'),
+                                                 fields.get('corridor_epoch')))
 
     def on_odom(self, msg):
         self.remember_timing('odom',seconds(msg.header.stamp))
@@ -172,17 +179,42 @@ class HighbayAdapter(Adapter):
         self.remember_timing('scan',seconds(msg.header.stamp))
         start=time.monotonic()
         self.scan_audit.clear()
+        missing_path=False
+        path_stamp=None
         try:
+            if self.mission.lidar_mode == 'stop-range':
+                # Check the Ouster stream without computing any road/ground score.
+                from .stop_range import _MOUNTS, _points
+                if msg.header.frame_id.lstrip('/') != _MOUNTS['e4'][0]:
+                    raise ValueError('SCAN_FRAME_MISMATCH')
+                xyz, _ = _points(msg)
+                if not np.any(np.isfinite(xyz).all(axis=1) & (np.abs(xyz).max(axis=1) > .01)):
+                    raise ValueError('SCAN_NO_VALID_RETURNS')
+                self.mission.scan(seconds(msg.header.stamp), None)
+                self.cloud_processing_ms = (time.monotonic()-start)*1000
+                return
             if self.profile=='marked_lap':
                 from .m4_path_scan import path_clearance
                 m=self.mission
                 path=m.lane.path if m.lane else ()
+                if path:
+                    path_stamp=m.lane.stamp
+                elif m.wait_lane_recovery:
+                    from .stop_range import _MOUNTS, _points
+                    if msg.header.frame_id.lstrip('/')==_MOUNTS[self.platform][0]:
+                        xyz,_=_points(msg)
+                        missing_path=len(xyz)>0 and bool(np.isfinite(xyz).all(axis=1).any())
                 clearance,obstacle=path_clearance(msg,path,self.platform,m.front,m.rear,self.scan_audit if self.diagnostics else None)
             else:
                 clearance, obstacle = scan_evidence(msg)
         except (ValueError, TypeError, KeyError, IndexError, AssertionError):
+            if self.mission.lidar_mode == 'stop-range':
+                if self.mission.armed:
+                    self.mission.stop('INVALID_RANGE_SCAN')
+                self.mission.scan_stamp = -math.inf
+                return
             clearance, obstacle = None, None
-        self.mission.scan(seconds(msg.header.stamp), clearance, obstacle)
+        self.mission.scan(seconds(msg.header.stamp), clearance, obstacle,missing_path=missing_path,path_stamp=path_stamp)
         self.cloud_processing_ms=(time.monotonic()-start)*1000.
 
     def on_objects(self, msg):
@@ -191,11 +223,17 @@ class HighbayAdapter(Adapter):
         if not -.05 <= self.now()-stamp <= .5:
             return
         signs = []
+        near_sign_unranged = False
         for obj in msg.status:
             fields = {kv.key:kv.value for kv in obj.values}
-            if obj.name != 'stop sign' or fields.get('valid', '').lower() != 'true':
+            if obj.name != 'stop sign':
                 continue
             try:
+                if fields.get('valid','').lower() != 'true':
+                    # Apparent size is a warning, never a substitute for metric range.
+                    near_sign_unranged |= (float(fields.get('box_height_fraction', 0)) >= .08
+                                           and float(fields.get('face_red_fraction') or 0) >= .16)
+                    continue
                 signs.append((float(fields['forward_m']), float(fields['lateral_m']),
                               int(fields['range_scan_stamp_ns'])*1e-9))
             except (KeyError, ValueError):
@@ -206,7 +244,7 @@ class HighbayAdapter(Adapter):
             if measurements[0][0]-.05 <= stamp <= measurements[-1][0]+.05:
                 t,s = zip(*measurements)
                 travel = float(np.interp(stamp,t,s))
-        self.mission.objects(stamp, signs, travel)
+        self.mission.objects(stamp, signs, travel, near_sign_unranged=near_sign_unranged)
 
     def permission_held(self):
         if self.operator_input=='terminal':
@@ -256,7 +294,7 @@ class HighbayAdapter(Adapter):
         if not 0<=self.age_clock()-self.feedback_time<=.5:
             return 'STALE_VEHICLE_SPEED'
         if not -.05<=self.now()-self.session_stamp<=.5:
-            return 'SESSION_RECORDING_UNAVAILABLE'
+            return 'SESSION_INPUTS_UNAVAILABLE' if self.separate else 'SESSION_RECORDING_UNAVAILABLE'
         return ''
 
     def tick(self):
@@ -289,10 +327,22 @@ class HighbayAdapter(Adapter):
         if self.platform=='e4':
             values.update(e4_state=self.e4_state,operator_permission=self.permission_held(),
                           operator_input=self.operator_input,keyboard_session=self.keyboard_session,
-                          recording_fresh=self.now()-self.session_stamp<=.5,hardware_fault=fault)
+                          hardware_fault=fault)
+            values['inputs_fresh' if self.separate else 'recording_fresh']=self.now()-self.session_stamp<=.5
+            if self.separate and not m.armed:
+                # Display blockers in the order an operator can address them before
+                # opening the permit terminal. The physical permit check still runs on enable.
+                readiness_fault='' if fault=='TERMINAL_LOST' and not self.ever_armed else fault
+                values['readiness_reason']=(
+                    readiness_fault or ('SESSION_INPUTS_UNAVAILABLE' if not values['inputs_fresh'] else '')
+                    or (m.lane.error() if m.lane else 'WAIT_FOR_CURRENT_LANE') or m.health(self.now())
+                    or ('STOP_RANGE_REQUIRED' if m.range_wait else '')
+                    or ('REQUIRE_DISABLED_NEUTRAL' if self.enabled_report or self.gear!=2 else '')
+                    or ('VEHICLE_MOVING' if abs(m.speed)>=.05 else '')
+                    or ('OBSERVE_ONLY' if self.dry else 'AWAIT_OPERATOR'))
         if self.adaptive:
             values.update(command_acceleration=m.acceleration,command_jerk=m.jerk)
-        values.update(event_station_m=m.event_station, dry_run=self.dry,
+        values.update(lidar_mode=m.lidar_mode, stop_range_wait=m.range_wait, event_station_m=m.event_station, dry_run=self.dry,
                       hold_duration_s=m.hold_duration,observed_zero_speed_mps=m.stop_zero_speed,
                       zero_speed_tolerance_mps=m.zero_speed_tolerance)
         if self.diagnostics:

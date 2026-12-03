@@ -134,6 +134,11 @@ class ObjectObserver(Node):
                     for u,v in projected.uv[indices].astype(int)[::2]:
                         cv2.circle(canvas,(u,v),2,(0,255,0),-1)
             values = dict(result,range_scan_stamp_ns=stamp_ns(cloud) if cloud is not None else None,confidence=float(det['confidence']),xyxy=det['xyxy'])
+            if name == 'stop sign':
+                values['box_height_fraction'] = max(0., det['xyxy'][3] - det['xyxy'][1]) / msg.height
+                if result.get('face_red_fraction') is None:
+                    from .stop_range import red_fraction
+                    values['face_red_fraction'] = red_fraction(bgr, det['xyxy'])
             status = DiagnosticStatus(name=name,hardware_id=msg.header.frame_id,message=result['reason'])
             status.values = [KeyValue(key=k,value=json.dumps(v) if not isinstance(v,str) else v)
                              for k,v in values.items()]

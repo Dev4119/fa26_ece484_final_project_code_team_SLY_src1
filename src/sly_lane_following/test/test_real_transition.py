@@ -96,3 +96,40 @@ def test_returning_pair_can_be_verified_without_image_row_pair():
     import copy
     s=warm();b=copy.deepcopy(r['candidates'][0]);b['id']=10;r['candidates'].append(b)
     assert s.compute(r,(600,800),int(2e9),CAM)['reason']=='AMBIGUOUS_CORRIDOR'
+
+def test_signed_handoff_requires_current_role_and_registered_common_path():
+    import copy
+    from test_width_history import QUALITY
+    cfg=dict(QUALITY,observed_lane_handoff=True,single_observed_target_max_m=7.,
+             single_fit_arc_m=1.5,width_min_arc_m=1.5,center_agreement_m=.25)
+    original=warm(cfg).corridor
+    stripe=dict(straight()['candidates'][1],id=17)
+    for align,retired,permitted in [(lambda p,t:p,{},True),(lambda p,t:None,{},False),
+                                    (lambda p,t:p,{17:'left'},False)]:
+        c=copy.deepcopy(original)
+        c.current_tracks[17]=dict(count=3)
+        scene=dict(candidates=[stripe],_align_previous=align,_retired_roles=retired)
+        answer=c.observed_return(scene,2_000_000_000,CAM,original,{17:stripe})
+        assert (answer is not None)==permitted
+        if answer:
+            points,meta=answer
+            assert c.ids['right']==17 and meta['selection']=='registered_observed_role'
+            assert np.max(abs(points[:,1]))<.01 and np.linalg.norm(points[0])<=7.
+
+
+def test_lateral_neighbor_cannot_reverse_an_established_boundary():
+    import copy
+    from test_width_history import QUALITY
+    cfg=dict(QUALITY,observed_lane_handoff=True,single_observed_target_max_m=7.,
+             single_fit_arc_m=1.5,width_min_arc_m=1.5,center_agreement_m=.25)
+    c=warm(cfg).corridor
+    x=np.linspace(4.,11.,60)
+    scene=detection(np.c_[x,x*0+4.8],np.c_[x,x*0+1.6])
+    outer,shared=scene['candidates']
+    outer['id'],shared['id']=11,1
+    for i in range(4):
+        stamp=2_000_000_000+i*40_000_000
+        c.observed[1]=(stamp-40_000_000,np.array(shared['points']))
+        c.current_tracks={b['id']:dict(count=8) for b in (outer,shared)}
+        assert c.observed_return(scene,stamp,CAM,copy.deepcopy(c),{11:outer,1:shared}) is None
+    assert c.ids=={'left':1,'right':2}

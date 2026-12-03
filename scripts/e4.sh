@@ -4,14 +4,17 @@ set -eo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-help}"
 if [[ "$action" == help ]]; then
-  echo 'Usage: bash scripts/e4.sh session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'Usage: bash scripts/e4.sh devices|stack|record|session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'devices [camera ouster dbw] | stack [--lidar-mode stop-range|clearance] [--model v3|night] [--device cuda-local|cuda-private|cpu] [--observe] [--diagnostics]'
+  echo 'perception [--model v3|night] [--device cuda-local|cuda-private|cpu] [--diagnostics] (official joystick driving)'
+  echo 'record lite|vision|fusion [--add /topic] [--exclude /topic]'
   echo 'session [--permit joy|keyboard|terminal] [--observe] [--start-mode wait_lane] [--device cuda|cuda-local|cuda-private|cpu] [--model v3|night]'
   echo 'diagnose-session [--device cuda|cuda-local|cuda-private|cpu] [--model v3|night] | enable [--keyboard|--terminal]'
   exit 0
 fi
 shift
 case "$action" in
-  session|diagnose-session) ;;
+  devices|perception|stack|record|session|diagnose-session) ;;
   enable) [[ $# == 0 || ( $# == 1 && ( $1 == --keyboard || $1 == --terminal ) ) ]] || { echo 'Usage: enable [--keyboard|--terminal]' >&2; exit 2; } ;;
   *) [[ $# == 0 ]] || { echo "Unexpected arguments for $action" >&2; exit 2; } ;;
 esac
@@ -72,6 +75,12 @@ case "$action" in
     check_ros
     exec "$python_bin" "$root/scripts/e4_session.py" --preflight "$@"
     ;;
+  devices) exec "$python_bin" "$root/scripts/e4_devices.py" "$@" ;;
+  perception) exec "$python_bin" "$root/scripts/e4_session.py" --perception-only "$@" ;;
+  stack)
+    check_ros
+    exec "$python_bin" "$root/scripts/e4_session.py" --stack "$@"
+    ;;
   session)
     check_ros
     exec "$python_bin" "$root/scripts/e4_session.py" "$@"
@@ -108,6 +117,7 @@ case "$action" in
     ;;
   view) exec ros2 run rqt_image_view rqt_image_view /sly/lane/debug_image ;;
   record)
+    if (( $# )); then exec "$python_bin" "$root/scripts/e4_record.py" "$@"; fi
     mkdir -p results/e4
     exec ros2 bag record -o "results/e4/run_$(date +%Y%m%d_%H%M%S)" \
       /oak/rgb/image_raw /oak/rgb/camera_info \

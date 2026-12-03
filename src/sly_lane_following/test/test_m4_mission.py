@@ -143,3 +143,71 @@ def test_marked_lap_stops_for_positive_hit_even_without_ground_evidence():
     assert m.arm(.2)[0]
     m.scan(.21,None,.15)
     assert not m.armed and m.reason == 'OBSTACLE_IN_STOPPING_SPACE'
+
+
+def test_marked_lane_waits_for_same_epoch_three_frames_and_new_path_scan():
+    from dataclasses import replace
+    m = HighbayMission(profile='marked_lap', recover_lane=True)
+    lane = lambda t:replace(observed(t),epoch='known')
+    feed(m,0.,path=lane)
+    assert m.arm(0.)[0]
+    for k in range(1,4):
+        feed(m,k*.1,path=lane)
+    assert m.handoff
+    m.event_station=3.
+    m.pending_zero(.4,.4)
+    assert m.tick(.39)==(0.,0.) and m.armed
+    m.observe_lane(replace(empty(.4),epoch='known',metric='CENTER_TEMPORAL_DISAGREEMENT'))
+    m.scan(.4,None,missing_path=True)
+    assert m.tick(.4)==(0.,0.) and m.event_station==3.
+    for t in (.41,.41,.42):
+        m.observe_lane(lane(t))
+        assert m.tick(t)==(0.,0.)
+    assert m.recovery_count==2
+    m.observe_lane(lane(.43))
+    assert m.tick(.43)==(0.,0.)
+    m.scan(.44,10.,path_stamp=.43)
+    assert m.tick(.44)[0]>0. and m.state=='STOP_APPROACH'
+    m.pending_zero(.45,.45)
+    m.observe_lane(replace(empty(.45),epoch='known'))
+    m.observe_lane(replace(observed(.46),epoch='other'))
+    assert not m.armed and m.reason=='LANE_IDENTITY_RECONFIRM_REQUIRED'
+
+
+def test_incomplete_zero_frame_never_resumes_with_unrelated_positive_request():
+    m=HighbayMission(profile='marked_lap',recover_lane=True)
+    feed(m,0.,path=observed)
+    assert m.arm(0.)[0]
+    for k in range(1,4):
+        feed(m,.1*k,path=observed)
+    m.pending_zero(.4,.4)
+    m.observe_lane(observed(.41))
+    assert not m.armed and m.reason=='INCOMPLETE_ZERO_LANE_FRAME'
+
+def test_stop_range_mode_requires_fresh_transport_and_confirmed_sign_distance():
+    m = HighbayMission(profile='marked_lap',lidar_mode='stop-range')
+    feed(m, 0., path=observed, space=None)
+    assert m.arm(0.)[0]
+    for n in range(1,5):
+        feed(m,n/10.,path=observed,space=None)
+    assert m.out_speed>0 and m.handoff
+    for n in range(5,8):
+        t=n/10.
+        m.odom(t,0.,0.,0.,0.)
+        m.scan(t,None)
+        m.observe_lane(observed(t))
+        m.objects(t,[],m.travel,near_sign_unranged=True)
+        m.tick(t)
+    assert m.armed and m.range_wait and m.out_speed==0
+    feed(m,.8,path=observed,space=None)
+    assert m.range_wait
+    for n in range(9,12):
+        feed(m,n/10.,path=observed,space=None,signs=[(6.,-1.5)])
+    assert not m.range_wait and m.event_station is not None
+    for n in range(12,21):
+        t=n/10.
+        m.odom(t,0.,0.,0.,0.)
+        m.observe_lane(observed(t))
+        m.objects(t,[],m.travel)
+        m.tick(t)
+    assert not m.armed and m.reason=='STALE_SCAN'

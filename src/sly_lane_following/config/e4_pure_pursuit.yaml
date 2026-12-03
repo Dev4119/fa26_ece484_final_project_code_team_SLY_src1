@@ -41,6 +41,7 @@ single_fit_arc_m: 1.5
 # Real-data corridor experiment. Pure Pursuit gains/geometry above are unchanged.
 # Budget is nominal-model sensitivity, not a calibrated physical confidence bound.
 quality_width_history: true
+observed_lane_handoff: true
 width_history_frames: 180
 width_min_arc_m: 1.5
 width_min_span_px: 70.0
