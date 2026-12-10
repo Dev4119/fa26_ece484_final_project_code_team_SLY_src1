@@ -1,8 +1,15 @@
 """Independent lane authority and keyboard selection for the modular GEM07 stack."""
+from dataclasses import dataclass
 import json
 import math
 
+from .lane_reidentification import measured_segment, same_near_path
 from .m4_mission import HighbayMission, Lane, LaneStartWindow, MAX_AGE
+
+
+@dataclass
+class ObservedLane(Lane):
+    measured_near_path: tuple = ()
 
 
 def decode_auto_frame(payload, max_speed, max_steering):
@@ -30,10 +37,11 @@ def decode_auto_frame(payload, max_speed, max_steering):
         if not data['valid'] and speed == 0. and steer == 0. and not path:
             return None  # no acquisition yet; never advance the path freshness clock
         raise ValueError('AUTO_FRAME_HEADER')
-    lane = Lane(stamp*1e-9, speed, steer, data['vision'], data['metric'],
+    lane = ObservedLane(stamp*1e-9, speed, steer, data['vision'], data['metric'],
                 data['mode'], tuple(map(tuple, path)), data['epoch'])
     if data['valid'] != (speed > 0 and not lane.error()):
         raise ValueError('INCONSISTENT_AUTO_FRAME')
+    lane.measured_near_path = measured_segment(data)
     return lane
 
 
@@ -44,17 +52,95 @@ class Gem07Mission(HighbayMission):
         self.stop_sign = stop_sign
         self.start_window = LaneStartWindow()
         self.auto_reauth = False
+        self.identity_anchor = None
+        self.identity_input_gap = False
+        self.reset_identity_candidate()
 
-    def observe_lane(self, lane, receipt):
+    def reset_identity_candidate(self, reason=None):
+        self.identity_window = LaneStartWindow()
+        self.identity_previous = ()
+        self.identity_reason = reason
+
+    def observe_lane(self, lane, receipt, *, motion=None, operator_free=False):
         if self.lane is not None and lane.stamp <= self.lane.stamp:
             return
+        if (self.handoff and self.armed and self.lane is not None
+                and lane.stamp-self.lane.stamp > MAX_AGE):
+            self.identity_input_gap = True
         self.start_window.observe(lane, receipt)
         if lane.error() or not lane.aligned() or lane.epoch is None:
             self.start_window.frames = 0
         if not self.handoff:
             self.lane = lane
+        else:
+            super().observe_lane(lane)
+        if self.recovery_started is not None and lane.epoch != self.recovery_epoch:
+            self.observe_new_identity(lane, receipt, motion, operator_free)
+        else:
+            if self.identity_reason is not None:
+                self.reset_identity_candidate()
+            if (self.armed and self.handoff and not self.wait_lane_recovery and not lane.error()
+                    and lane.epoch is not None and lane.epoch == self.recovery_epoch):
+                self.identity_input_gap = False
+                path = getattr(lane, 'measured_near_path', ())
+                self.identity_anchor = (lane.stamp, path, lane.epoch) if path else None
+
+    def stationary_handback(self, now, operator_free):
+        return (operator_free and self.armed and self.handoff and self.wait_lane_recovery
+                and self.identity_input_gap and not self.auto_reauth
+                and abs(self.speed) < .05 and -.05 <= now-self.odom_stamp <= MAX_AGE
+                and self.recovery_started is not None and 0 <= now-self.recovery_started < 20.)
+
+    def observe_new_identity(self, lane, now, motion, operator_free):
+        if not self.stationary_handback(now, operator_free):
+            self.reset_identity_candidate('WAIT_STATIONARY_KEY_RELEASE')
             return
-        super().observe_lane(lane)
+        anchor = self.identity_anchor
+        path = getattr(lane, 'measured_near_path', ())
+        if (not anchor or not path or lane.error() or not lane.aligned() or not lane.epoch
+                or anchor[2] != self.recovery_epoch
+                or not anchor[2].rpartition(':')[0]
+                or anchor[2].rpartition(':')[0] != lane.epoch.rpartition(':')[0]
+                or abs(anchor[0]-self.recovery_started) > MAX_AGE):
+            self.reset_identity_candidate('IDENTITY_PAINT_OR_REFERENCE_MISSING')
+            return
+        try:
+            if motion is None:
+                raise ValueError('IDENTITY_MOTION_MISSING')
+            reference = motion.align_identity(anchor, lane.stamp)
+        except ValueError as exc:
+            self.reset_identity_candidate(str(exc))
+            return
+        if (not same_near_path(path, reference)
+                or (not motion.cfg.get('verified_cache_motion_bounds')
+                    and not same_near_path(path, anchor[1]))):
+            self.reset_identity_candidate('IDENTITY_NEAR_GEOMETRY_CONFLICT')
+            return
+        if (self.identity_previous and self.identity_window.epoch == lane.epoch
+                and not same_near_path(path, self.identity_previous)):
+            self.reset_identity_candidate()
+        self.identity_previous = path
+        self.identity_window.observe(lane, now)
+        self.identity_reason = 'CONFIRMING_MEASURED_LANE'
+
+    def confirm_identity(self, now, operator_free):
+        window = self.identity_window
+        if not window.frames:
+            return False
+        if not self.stationary_handback(now, operator_free):
+            self.reset_identity_candidate()
+            return False
+        lane = self.lane
+        if (lane is None or lane.epoch == self.recovery_epoch or not lane.epoch
+                or window.epoch != lane.epoch or window.last_stamp != lane.stamp
+                or window.blocker(now, min_duration=.15)):
+            return False
+        self.recovery_epoch = lane.epoch
+        self.recovery_first = window.first_stamp
+        self.recovery_count = window.frames
+        self.recovery_previous = lane
+        self.reset_identity_candidate()
+        return True
 
     def reject_lane(self, reason):
         self.begin_lane_wait(reason)
@@ -62,6 +148,7 @@ class Gem07Mission(HighbayMission):
     def invalidate_input(self, reason):
         # A corrupt frame must not make the previous command appear current.
         self.lane = None
+        self.reset_identity_candidate()
         self.start_window = LaneStartWindow()
         if self.armed:
             if self.handoff and self.recovery_started is None:
@@ -115,6 +202,9 @@ class Gem07Mission(HighbayMission):
             return False, 'STALE_ODOMETRY'
         if abs(self.speed) >= .05:
             return False, 'VEHICLE_MOVING'
+        self.identity_anchor = None
+        self.identity_input_gap = False
+        self.reset_identity_candidate()
         self.armed = self.used = True
         self.still_since = self.stop_zero_speed = None
         self.hold_duration = 0.

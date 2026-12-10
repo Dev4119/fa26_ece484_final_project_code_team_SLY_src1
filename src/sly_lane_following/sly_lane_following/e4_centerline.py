@@ -79,8 +79,14 @@ class CenterlineNode(LaneNode):
                 sides = dict(zip(('left', 'right'), control['resolved_pair']))
             roles = {identity: side for side, identity in sides.items()
                      if control.get('observed_id', identity) == identity}
+            if control.get('observed_role'):
+                roles = {control['observed_id']: control['observed_role']}
+            candidates = result.get('candidates', [])
+            measured = control.pop('observed_pixels', None)
+            if measured is not None:
+                candidates = [dict(id=control['observed_id'], knots=measured)]
             result['observed_paint_x_m'] = current_paint_spans(
-                result.get('candidates', []), roles, self.servo.projector,
+                candidates, roles, self.servo.projector,
                 self.current_camera, self.current_mask, self.detector.cfg['row_step'])
         frame = path_frame(stamp_ns(header), header.frame_id, result, epoch)
         if debug is not None and frame['valid'] and self.debug_pub.get_subscription_count():

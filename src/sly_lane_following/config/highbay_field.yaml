@@ -1,0 +1,15 @@
+# Highbay width from independent prior RGB dual observations, bend_01.
+# The first 120 dual/mixed widths had median 3.303734 m.
+field_width_m: 3.3037
+field_width_radius_m: 0.10
+field_outer_side: left
+observed_lane_handoff: true
+quality_width_history: true
+width_min_arc_m: 1.5
+width_history_frames: 180
+single_fit_arc_m: 1.5
+single_observed_target_max_m: 7.0
+width_min_span_px: 70
+width_radius_floor_m: 0.10
+width_drift_mps: 0.02
+single_error_budget_m: 0.25

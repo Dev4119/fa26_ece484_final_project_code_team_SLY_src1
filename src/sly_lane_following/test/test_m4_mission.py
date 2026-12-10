@@ -279,3 +279,14 @@ def test_gem07_late_lane_after_arm_still_stops():
     # Missing epoch cannot establish same-lane recovery.
     feed(m, 2.55, path=observed)
     assert not m.armed and m.reason == 'LANE_IDENTITY_RECONFIRM_REQUIRED'
+
+
+def test_rooftop_blind_margin_applies_only_to_positive_path_hits():
+    m = HighbayMission('wait_lane', profile='marked_lap', obstacle_blind_margin=1.8)
+    for t in (0., .1, .2):
+        feed(m, t, path=observed)
+    assert m.arm(.2)[0]
+    m.scan(.21, 1.7, float("inf"))
+    assert m.armed
+    m.scan(.22, 1.7, 1.7)
+    assert not m.armed and m.reason == 'OBSTACLE_IN_STOPPING_SPACE'

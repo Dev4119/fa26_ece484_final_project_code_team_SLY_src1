@@ -12,7 +12,7 @@ lookahead_m: 5.0
 max_projection_m: 30.0
 min_span_fraction: 0.08
 smoothing_s: 0.12
-max_steering: 0.25
+max_steering: 0.44  # radians, matched to the GEM07 execution limit
 steering_rate: 0.6
 speed: 2.0  # Nominal cruise target in m/s.
 speed_limit_profile: e4_gem07.yaml  # Apply max_speed before turn and single-side reductions.

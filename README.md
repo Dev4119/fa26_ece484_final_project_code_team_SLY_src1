@@ -1,8 +1,12 @@
 # Team SLY — ECE484 GEM Final Project
 
-## Milestone 4 · GEM07 与 Highbay 两圈
+## GEM07 场地巡线 · 12 月 10 日真实回放基线
 
-本版本包含 GEM07 运行所需的源码、车道与目标检测权重、V4 人框回归系数和车辆配置。在有标线的 Highbay 起点一次使能，仿真车辆连续两圈各完成一次 STOP 停车并自动恢复，车头分别停在线前 0.360 m 和 0.369 m。GEM07 实车两圈仍待现场验证。
+12 月 3 日人工驾驶主包共有 4,536 帧。新版在其中 4,173 帧生成有效跟踪目标。右转入口比上一版多恢复 153 帧，入口最初仍有 2.733 秒无目标。此版本的实车闭环整圈仍待验证。[逐段回放指标](results/milestone4_stop_sign/gem07_turn_recovery_20261210/comparison.json) · [GEM07 进度](GEM07_STARTUP_AI_ZH.md) · [实车指令](E4_QUICKSTART_ZH.md)
+
+## Milestone 4 · 先前版本的 Highbay 两圈
+
+仓库包含 GEM07 运行所需的源码、车道与目标检测权重、V4 人框回归系数和车辆配置。下方验收记录对应当时冻结的版本。在有标线的 Highbay 起点一次使能，仿真车辆连续两圈各完成一次 STOP 停车并自动恢复，车头分别停在线前 0.360 m 和 0.369 m。GEM07 实车两圈仍待现场验证。
 
 [实车操作指南](E4_QUICKSTART_ZH.md) · [实车排障交接](E4_AI_HANDOFF_ZH.md) · [Highbay 验收记录](sim/milestone4/qualification_v4/two_laps.json) · [验收版本与模型哈希](sim/milestone4/qualification_v4/driving_version.json) · [项目网站](https://safeautonomy-illinois-students.github.io/fa26_ece484_final_project_site_team_SLY/)
 

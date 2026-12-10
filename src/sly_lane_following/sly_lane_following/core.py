@@ -775,6 +775,22 @@ class LaneDetector:
                 self.identity_lost=True
         self.gray_previous=gray
 
+    def remember_field_exit(self, roles, candidates, stamp):
+        """Share a verified ground-plane handoff with the pixel identity tracker."""
+        if set(roles) != {'left', 'right'} or roles['left'] == roles['right']:
+            return
+        live = {candidate['id'] for candidate in candidates}
+        # Ground association confirmed both sides in this frame. Preserve old
+        # role labels for ambiguity checks, but never swap a known side.
+        for side, identity in roles.items():
+            if (identity not in live or self.roles.get(identity, side) != side
+                    or self.retired_roles.get(identity, side) != side):
+                return
+        self.roles.update({identity: side for side, identity in roles.items()})
+        # assign candidates from the nearest shared paint of these verified roles
+        self.previous_pair = (roles['left'], roles['right'])
+        self.role_seen_stamp = stamp
+
     def begin_ego_reacquisition(self):
         # Track numbers remain unique until detector.reset(). A lost lane does
         # not license a continuously tracked stripe to reverse its last role.

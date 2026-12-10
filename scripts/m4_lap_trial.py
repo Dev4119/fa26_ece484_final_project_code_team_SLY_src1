@@ -43,6 +43,9 @@ def fingerprint(params, control, out):
               'config/highbay_enet.yaml': digest(PACKAGE/'config/highbay_enet.yaml'),
               'odometry_finish': digest(SCRIPTS/'m4_lap_finish.py'),
               'control.yaml': digest(control)}
+    if 'obstacle_blind_margin_m' in params['adapter']:
+        inputs['field_scene_generator'] = digest(SCRIPTS/'m4_marking_trial.py')
+        inputs['field_scene_track_mesh'] = digest(Path('/workspace/gem_simulator/gem_gazebo/models/highbay_track/meshes/highbay_track.dae'))
     for key in ('weights','road_user_weights'):
         if key in params['objects']:
             weight = Path(params['objects'][key])
@@ -90,6 +93,8 @@ def main():
                         help='Local bend diagnostic. This scene cannot qualify a formal run.')
     parser.add_argument('--local-distance',type=float,default=22.)
     parser.add_argument('--shorts',nargs=3,type=Path,metavar=('BEND','INTRUSION','REPEAT'))
+    parser.add_argument('--field-course', action='store_true',
+                        help='fixed-width long bend, inner gap and adjacent exit fixture')
     parser.add_argument('--engineering-probe',action='store_true',
                         help='Unqualified development observation before the new detector/media is available')
     a=parser.parse_args()
@@ -114,6 +119,11 @@ def main():
         parser.error('--marking-section requires the recorded bend runner')
     route.OUT=out
     track=route.Track('full-lap')
+    if a.field_course:
+        if a.marking_section:
+            parser.error('Select either the field course or a single marking section')
+        from m4_marking_trial import make_section
+        make_section(world,track,'field',5)
     if a.marking_section:
         from m4_marking_trial import make_section, pose_at
         variant = a.marking_section
@@ -126,6 +136,8 @@ def main():
     config=PACKAGE/'config'
     control=out/'control.yaml'
     cfg=yaml.safe_load((config/'sim_pure_pursuit.yaml').read_text())
+    if a.field_course:
+        cfg.update(yaml.safe_load((config/'highbay_field.yaml').read_text()))
     cfg['adaptive_speed']=True
     control.write_text(yaml.safe_dump(cfg,sort_keys=True))
     params=dict(lane=dict(config=config/'highbay_enet.yaml',control_config=control,
@@ -133,6 +145,10 @@ def main():
                 objects=dict(platform='sim',weights=MODELS/'yolo11n.pt',device='cuda'),
                 adapter=dict(platform='sim',dry_run='false',mission_profile='marked_lap',start_mode='wait_lane',
                              adaptive_speed='true',mission_speed_limit=0.2,diagnostics='true'))
+    if a.field_course:
+        # Last positive centered-cone return was at 1.80 m from the bumper.
+        # This margin acts on positive hits only, ahead of the lidar blind wedge.
+        params['adapter']['obstacle_blind_margin_m'] = 1.8
     if not a.engineering_probe:
         params['objects']['road_user_weights']=MODELS/'person_cone_best.pt'
     procs={}
@@ -204,6 +220,9 @@ def main():
                 continue
             if not a.engineering_probe and not (out/'media_ready.json').is_file():
                 continue
+            if a.field_course and not any(endpoint.node_name == 'ackermann_controller'
+                    for endpoint in observer.get_subscriptions_info_by_topic('/ackermann_cmd')):
+                continue
             if not model_report.get('ready'):
                 continue
             if signature is None:
@@ -236,10 +255,12 @@ def main():
         observer.start=observer.odom_stamp
         scorer=CourseScore(track,spawn_x,a.case,observer.start)
         scorer.marking_challenge = a.marking_section
+        if a.field_course and a.case == 'bend':
+            scorer.distance=52.
         if a.local_pose:
             track.previous_s=track.project(spawn_x,spawn_y)[0]
             scorer.distance=.9*a.local_distance
-        finisher=OdomFinish(a.case,observer.odom,a.local_distance if a.local_pose else (11. if a.case=='intrusion' else 34.))
+        finisher=OdomFinish(a.case,observer.odom,a.local_distance if a.local_pose else (11. if a.case=='intrusion' else 57. if a.field_course and a.case=='bend' else 34.))
         observer.active=True
         write_json(out/'armed.json',dict(sim_stamp=observer.start,spawn_x=spawn_x,spawn_y=spawn_y,spawn_yaw=spawn_yaw))
         last_stamp=-1.
@@ -381,7 +402,33 @@ def main():
                     result['driving_issue']='SOURCE_CHANGED_DURING_RUN'
             except (RuntimeError,OSError) as exc:
                 result['driving_issue']=str(exc)
-        if a.marking_section and result.get('section') and (out/'telemetry.jsonl').is_file():
+        if a.field_course and observer.rows and a.case in ('bend', 'two_laps'):
+            # The neighboring road is only scenery. Use the original lane mesh as
+            # an independent oracle and require physical passage through each exit.
+            exit_station = 46.
+            start_station = track.project(spawn_x, spawn_y)[0]
+            exits = []
+            for line in (out/'route_scores.jsonl').read_text().splitlines():
+                row = json.loads(line)
+                gate = (exit_station-start_station) % track.total + len(exits)*track.total
+                if row['progress_m'] >= gate:
+                    exits.append(row)
+            release_at = result.get('automatic_terminal_release_s', math.inf)
+            interrupted = [r for r in observer.rows
+                           if r['odom_stamp'] < release_at and r['state'] in
+                           ('WAIT_LANE_RECOVERY','WAIT_REAUTHORIZE','STOPPED')]
+            required = 2 if a.case == 'two_laps' else 1
+            result['field_exits'] = exits
+            result['unexpected_recovery_samples'] = len(interrupted)
+            result['section'] = dict(entry_station_m=34.,exit_station_m=48.,issues=[])
+            if (len(exits) != required or any(r['footprint_margin_m'] < 0 for r in exits)
+                    or interrupted):
+                result['driving_passed'] = False
+                result['section']['issues'].append('FIELD_EXIT_OR_RECOVERY')
+        if a.engineering_probe and result.get('section'):
+            result['section']['target_audit'] = 'OBSERVATION_RECORDING_DISABLED'
+        if (not a.engineering_probe and (a.marking_section or a.field_course)
+                and result.get('section') and (out/'telemetry.jsonl').is_file()):
             from m4_marking_evidence import audit as audit_targets
             write_json(out/'acceptance.json',result)
             mesh=Path('/workspace/gem_simulator/gem_gazebo/models/highbay_track/meshes/highbay_track.dae')

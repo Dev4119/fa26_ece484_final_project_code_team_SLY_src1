@@ -13,18 +13,19 @@ if [[ "$1" == debug_straight ]]; then
   set -- stop "$@"
 fi
 if [[ "$1" == suite ]]; then
-  if [[ $# -ne 2 ]]; then
-    echo "Usage: bash scripts/m4_highbay.sh suite NEW_RESULT_DIRECTORY" >&2
+  if [[ $# -gt 3 || ( $# -eq 3 && "$3" != --field-course ) ]]; then
+    echo "Usage: bash scripts/m4_highbay.sh suite NEW_RESULT_DIRECTORY [--field-course]" >&2
     exit 2
   fi
   suite="$2"
+  shift 2
   mkdir -p "$(dirname "$suite")"
   mkdir "$suite"
   for trial in bend intrusion repeat; do
-    bash scripts/m4_highbay.sh "$trial" "$suite/$trial" | tee "$suite/$trial.log"
+    bash scripts/m4_highbay.sh "$trial" "$suite/$trial" "$@" | tee "$suite/$trial.log"
   done
   bash scripts/m4_highbay.sh two_laps "$suite/two_laps" \
-    --shorts "$suite/bend" "$suite/intrusion" "$suite/repeat" | tee "$suite/two_laps.log"
+    --shorts "$suite/bend" "$suite/intrusion" "$suite/repeat" "$@" | tee "$suite/two_laps.log"
   exit
 fi
 export SLY_ROS_DOMAIN_ID="${SLY_ROS_DOMAIN_ID:-93}"

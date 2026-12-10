@@ -255,6 +255,8 @@ class LaneNode(Node):
             result['_align_confirmed'] = align_previous
             result['_paint_groups'] = lambda roles: connect_observed(current_gray,result['candidates'],roles)
             result['_retired_roles'] = self.detector.retired_roles
+        if observed_mask is not None and self.metric_control and self.servo.cfg.get("field_island_turn"):
+            result["_field_mask"] = observed_mask
         debug = result.get("debug_image")
         if debug is None:
             raise ValueError("LaneDetector.process must return debug_image")
@@ -265,11 +267,23 @@ class LaneNode(Node):
             control = self.servo.compute(result,raw.shape,stamp,camera,path_only=self.path_only) if self.metric_control else self.servo.compute(result,raw.shape,stamp)
             if result.pop('_align_previous',None) and control.get('valid') and control.get('observation_mode')!='predicted_cached_path':
                 self.last_path_image=(stamp,current_gray)
+            result.pop('_field_mask',None)
             result.pop('_align_confirmed',None)
             result.pop('_paint_groups',None)
             result.pop('_retired_roles',None)
+            field = getattr(self.servo.corridor, 'field_diagnostic', {})
+            if field:
+                if control.get('valid') and control.get('field_exit_pair'):
+                    self.detector.remember_field_exit(control['field_exit_pair'], result['candidates'], stamp)
+                control['field_perimeter'] = field.copy()
+                if debug is not None:
+                    perimeter = next((b for b in result['candidates'] if b['id'] == field.get('id')), None)
+                    if perimeter is not None:
+                        cv2.polylines(debug, [np.rint(perimeter['points']).astype(np.int32)], False, (255, 130, 200), 1)
+                    caption = f"Outer {field['state']} {field['adjacency']} / {control.get('reason', '')}"
+                    cv2.putText(debug, caption, (8, 40), cv2.FONT_HERSHEY_SIMPLEX, .48, (255, 230, 200), 1)
             if self.detector.reacquiring_ego:
-                if control.get('valid'):
+                if control.get('valid') and control.get('selection') != 'observed_island_turn':
                     self.detector.reacquiring_ego=False
                 elif result.get('vision_valid') and control['reason'] in ('NEW_PAIR_OUTSIDE_HEADING','CURRENT_NEAR_CORRIDOR_CONFLICT'):
                     self.detector.roles.clear()

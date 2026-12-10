@@ -59,7 +59,7 @@ def generate_launch_description():
     spec.loader.exec_module(module)
     actions=[]
     replaced=0
-    for action in module.generate_launch_description().entities:
+    for action in module.generate_launch_description(wait_for_controllers=True).entities:
         if isinstance(action,Node) and action.node_package=='ros_gz_sim':
             actions.append(OpaqueFunction(function=spawn_instrumented))
             replaced+=1
@@ -67,4 +67,3 @@ def generate_launch_description():
             actions.append(action)
     if replaced!=1:raise RuntimeError('Could not uniquely identify stock spawn action')
     return LaunchDescription(actions)
-

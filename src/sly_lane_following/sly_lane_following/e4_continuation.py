@@ -78,6 +78,27 @@ class MeasuredPath:
         bounds = self.cfg.get('verified_cache_motion_bounds')
         if active and not (bounds or self.simulation):
             raise ValueError('MOTION_CALIBRATION_PENDING')
+        cache, error = self._integrate(source, path, epoch, now, bounds)
+        points, extra = cache.predict(round(now*1e9),'FRAME_DROPPED',conflict=False,motion_error_bound_m=error)
+        out = self.command.compute(points,round(now*1e9),self.camera,extra)
+        if not out['valid']:
+            raise ValueError(out['reason'])
+        out['motion_bound_verified'] = bool(bounds) or self.simulation
+        return out
+
+    def align_identity(self, reference, stamp):
+        """Move historical paint into the candidate frame only for comparison."""
+        source, path, epoch = reference
+        if not 0 < stamp-source < 20.:
+            raise ValueError('IDENTITY_REFERENCE_EXPIRED')
+        cache, error = self._integrate(source, path, epoch, stamp, self.cfg.get('verified_cache_motion_bounds'))
+        if error > .1 or cache.travel > 1.25 or abs(cache.pose[2]) > math.radians(10):
+            raise ValueError('IDENTITY_MOTION_TOO_LARGE')
+        x, y, yaw = cache.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        return (np.asarray(path)-[x,y]) @ np.array([[c,-s],[s,c]])
+
+    def _integrate(self, source, path, epoch, now, bounds):
         samples = list(self.samples)
         start = bisect_right([row[0] for row in samples],source)-1
         if start < 0 or source-samples[start][0] > .1:
@@ -103,12 +124,7 @@ class MeasuredPath:
                     error += (dv+7*dw)*(stop-last)
                 last = stop
             current = end
-        points, extra = cache.predict(round(now*1e9),'FRAME_DROPPED',conflict=False,motion_error_bound_m=error)
-        out = self.command.compute(points,round(now*1e9),self.camera,extra)
-        if not out['valid']:
-            raise ValueError(out['reason'])
-        out['motion_bound_verified'] = bool(bounds) or self.simulation
-        return out
+        return cache, error
 
 
 def subscribe_camera(node,memory,topic):

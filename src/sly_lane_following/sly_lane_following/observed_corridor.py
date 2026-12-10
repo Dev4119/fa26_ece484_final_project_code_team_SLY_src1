@@ -107,6 +107,7 @@ class ObservedCorridor(QualityCorridor):
                     ref = ref[np.linalg.norm(ref,axis=1)<=cap]
                     if len(prefix)>=4 and len(ref)>=2 and agreement(prefix,ref,self.cfg['center_agreement_m']) is False:
                         raise ValueError('CENTER_TEMPORAL_DISAGREEMENT')
+            self.validate_selected_path(result, points, extra, camera)
             self.previous_path = points.copy()
             self.previous_path_stamp = stamp
             self.last_choice = extra['observation_mode']
@@ -127,6 +128,9 @@ class ObservedCorridor(QualityCorridor):
                 if identity in by:
                     self.observed[identity] = stamp,np.asarray(by[identity]['points'])
 
+    def validate_selected_path(self, result, points, meta, camera):
+        """Optional site topology check, including paths from reacquisition."""
+
     def observed_return(self,result,stamp,camera,old,by):
         """Recover a role from a signed temporal match or an observed opposite edge."""
         previous=old.pair_witness
@@ -139,7 +143,7 @@ class ObservedCorridor(QualityCorridor):
         if not old.widths or not old.ids or old.need_ego_pair:
             return None
         cap=self.cfg['single_observed_target_max_m']
-        width=float(np.median(old.widths))
+        width=old.lane_width(old.widths)
         retired=result.get('_retired_roles',{})
         align=result.get('_align_confirmed',result.get('_align_previous'))
         ref=align(old.previous_path,old.previous_path_stamp) if align and old.previous_path is not None else None
@@ -227,7 +231,7 @@ class ObservedCorridor(QualityCorridor):
         trial=copy.deepcopy(old)
         trial.ids=ids.copy()
         trial.widths=(old.widths+[w])[-self.cfg['width_history_frames']:]
-        estimate=float(np.median(trial.widths))
+        estimate=trial.lane_width(trial.widths)
         trial.width_radius=max(old.width_radius or self.cfg['width_radius_floor_m'],2.5*mad,abs(w-estimate))
         trial.last_dual=stamp
         trial.single_travel_bound=0.
@@ -259,6 +263,9 @@ class ObservedCorridor(QualityCorridor):
         meta.update(width_updated=True,selection='observed_opposite_return')
         return pts,meta
 
+    def resolve_conflicting_offers(self, result, stamp, camera, old, by, offers):
+        return None
+
     def choose(self,result,stamp,camera,old,by,base,reason):
         cap = self.cfg['single_observed_target_max_m']
         tolerance = self.cfg['center_agreement_m']
@@ -282,7 +289,7 @@ class ObservedCorridor(QualityCorridor):
             'REACQUISITION_IDENTITY_CONFLICT','AMBIGUOUS_CORRIDOR','SINGLE_CORRIDOR_CONTRADICTION'}
         if not eligible:
             raise ValueError(reason)
-        width = float(np.median(old.widths))
+        width = old.lane_width(old.widths)
         offers = []
         for index,role in enumerate(('left','right')):
             identity=old.ids.get(role)
@@ -326,7 +333,14 @@ class ObservedCorridor(QualityCorridor):
         base_near = near(base[0]) if base else None
         if base is not None and near_evidence(by.values(),base[0],base[1]['lane_width_m'],
                                               self.projector,camera,cap)['conflict']:
-            raise ValueError('CURRENT_NEAR_CORRIDOR_CONFLICT')
+            resolved = self.resolve_conflicting_offers(result,stamp,camera,old,by,offers)
+            if resolved is None:
+                raise ValueError('CURRENT_NEAR_CORRIDOR_CONFLICT')
+            return resolved
+        if base is None and reason in ('REACQUISITION_WIDTH_CONFLICT','REACQUISITION_IDENTITY_CONFLICT','AMBIGUOUS_CORRIDOR'):
+            resolved = self.resolve_conflicting_offers(result,stamp,camera,old,by,offers)
+            if resolved is not None:
+                return resolved
         if not offers:
             if base is None:
                 raise ValueError(reason)
@@ -340,7 +354,10 @@ class ObservedCorridor(QualityCorridor):
             shared = agreement(near(points),near(offers[1][1]),tolerance)
             if shared is False:
                 if base is None:
-                    raise ValueError('CURRENT_NEAR_CORRIDOR_CONFLICT')
+                    resolved = self.resolve_conflicting_offers(result,stamp,camera,old,by,offers)
+                    if resolved is None:
+                        raise ValueError('CURRENT_NEAR_CORRIDOR_CONFLICT')
+                    return resolved
                 return base
             if shared is None and np.linalg.norm(points[-1])+tolerance>=np.linalg.norm(offers[1][1][0]):
                 if base is None:

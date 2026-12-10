@@ -16,11 +16,31 @@ class RuntimePathCache:
         self.feedback=deque(maxlen=200)
         self.cache=FinitePathCache(config['wheelbase'], max_age_s=config.get('cache_age_s',1.5),
                                    max_travel_m=config.get('cache_distance_m',.3))
+        if config.get('field_width_m'):
+            # Missing common paint extent is an observation dropout. predict()
+            # still enforces motion, age, travel and current near-conflict checks.
+            self.cache.SUPPORT_FAILURES = self.cache.SUPPORT_FAILURES | {'BOUNDARY_ASSOCIATION_UNVERIFIED'}
         self.hard_stop=False; self.established=False
 
     def reset(self):
         self.current.reset(); self.feedback.clear()
         self.cache.clear(); self.cache.motion_stamp=None; self.hard_stop=False; self.established=False
+
+    @property
+    def field_diagnostic(self):
+        return getattr(self.current, 'field_diagnostic', {})
+
+    @property
+    def ids(self):
+        return self.current.ids
+
+    def lost_both(self, stamp, memory_s):
+        return self.current.lost_both(stamp, memory_s)
+
+    def start_reacquisition(self):
+        self.current.start_reacquisition()
+        self.cache.clear()
+        self.established = False
 
     def feedback_sample(self, stamp, speed, yaw_rate):
         if self.feedback and stamp<=self.feedback[-1][0]:

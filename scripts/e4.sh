@@ -6,6 +6,7 @@ action="${1:-help}"
 if [[ "$action" == help ]]; then
   echo 'Usage: bash scripts/e4.sh devices|stack|operator|record|session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
   echo 'devices [camera ouster dbw] | stack [--stop-sign] [--lidar-mode stop-range|clearance] [--model v3|night] [--device cuda-local|cuda-private|cpu] [--observe] [--diagnostics]'
+  echo 'stack or perception [--field-outer left|right|off] (GEM07 surveyed track; off selects width only)'
   echo 'operator (local E/U and W/A/D/S window for stack)'
   echo 'perception [--model v3|night] [--device cuda-local|cuda-private|cpu] [--diagnostics] (official joystick driving)'
   echo 'record lite|vision|fusion [--add /topic] [--exclude /topic]'

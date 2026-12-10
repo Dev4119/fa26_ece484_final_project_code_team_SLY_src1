@@ -124,6 +124,9 @@ class CorridorGeometry:
         if len(points)<4:raise ValueError('BOUNDARY_SUPPORT_TOO_SHORT')
         return points
 
+    def lane_width(self, observations):
+        return float(np.median(observations))
+
     def propose_width(self,width,mad,boundaries,candidates,ids,stamp):
         if self.widths and abs(width-np.median(self.widths))>self.cfg.get('width_change_max_m',.3):
             self.latched=True;raise ValueError('WIDTH_CHANGED')
@@ -212,7 +215,7 @@ class CorridorGeometry:
                     raise ValueError('AMBIGUOUS_CORRIDOR')
                 if identity in roles and roles[identity]!=role:raise ValueError('AMBIGUOUS_CORRIDOR')
                 roles[identity]=role
-        width=float(np.median(self.widths));horizon=c['lookahead_m']+width
+        width=self.lane_width(self.widths);horizon=c['lookahead_m']+width
         def centerline(candidate,role):
             observed=self.boundary(candidate['points'],camera)
             end=next((i for i,p in enumerate(observed) if np.linalg.norm(p)>horizon),len(observed))
@@ -307,7 +310,7 @@ class CorridorGeometry:
         visible=[(side,candidates[i]) for side,i in self.ids.items() if i in candidates]
         if not visible or len(self.widths)<c.get('width_init_frames',8):
             self.latched=bool(self.ids);raise ValueError('NO_RELIABLE_SINGLE_BOUNDARY')
-        width=float(np.median(self.widths));horizon=c['lookahead_m']+width
+        width=self.lane_width(self.widths);horizon=c['lookahead_m']+width
         usable=[];clamped=[]
         for side,b in visible:
             if b['score']<.7:continue
@@ -361,6 +364,11 @@ class VisualPurePursuit:
         if config.get('observed_lane_handoff',False):
             from .observed_corridor import ObservedCorridor
             corridor_type=ObservedCorridor
+        if config.get('field_width_m') is not None and config.get('allow_single_boundary'):
+            if not config.get('observed_lane_handoff'):
+                raise ValueError('FIELD_REQUIRES_OBSERVED_BOUNDARIES')
+            from .field_corridor import FieldCorridor
+            corridor_type = FieldCorridor
         self.corridor=corridor_type(config,self.projector) if config.get('allow_single_boundary',False) else None
         if config['wheelbase'] <= 0 or config['lookahead_m'] <= 0:
             raise ValueError('INVALID_VEHICLE_GEOMETRY')

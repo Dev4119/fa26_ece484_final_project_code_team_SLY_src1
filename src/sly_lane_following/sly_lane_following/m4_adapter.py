@@ -73,6 +73,8 @@ class HighbayAdapter(Adapter):
             geometry=dict(recover_lane=self.profile=='marked_lap',front=float(self.cfg.get('front_from_base_m',1.835)),
                           rear=float(self.cfg.get('rear_axle_to_base_m',1.2904)),
                           sign_to_line=float(self.cfg.get('sign_to_line_m',0.)),zero_speed_tolerance=0.)
+        if self.platform == 'sim' and self.profile == 'marked_lap':
+            geometry['obstacle_blind_margin'] = self.declare_parameter('obstacle_blind_margin_m', 0.).value
         stop_sign = self.declare_parameter('stop_sign',False).value
         mission_type = HighbayMission
         if self.modular_stack:
@@ -97,7 +99,8 @@ class HighbayAdapter(Adapter):
             self.measured_path = MeasuredPath(control_config)
             if self.modular_stack:
                 from .gem07_mission import CommandSelection
-                self.selection = CommandSelection(self.gate.max_speed, self.gate.max_steering, control_config['steering_rate'])
+                manual_limit = min(self.gate.max_steering, self.cfg.get('keyboard_front_steering', self.gate.max_steering))
+                self.selection = CommandSelection(self.gate.max_speed, manual_limit, control_config['steering_rate'])
             if self.platform=='e4':
                 subscribe(self,self.measured_path)
             else:
@@ -200,7 +203,7 @@ class HighbayAdapter(Adapter):
         if self.mission.lane is not None and lane.stamp <= self.mission.lane.stamp:
             return
         self.remember_timing('lane', lane.stamp)
-        self.mission.observe_lane(lane, now)
+        self.mission.observe_lane(lane, now, motion=self.measured_path, operator_free=self.operator_free_for_handback())
         self.remember_path(lane)
         if self.mission.armed and not self.mission.start_window.blocker(now):
             self.start_marker('PATH_READY', source_stamp_s=lane.stamp)
@@ -495,6 +498,10 @@ class HighbayAdapter(Adapter):
                 self.start_marker('PATH_READY', source_stamp_s=m.lane.stamp)
         return response
 
+    def operator_free_for_handback(self):
+        link = self.terminal_link
+        return bool(link and link.connected() and not link.braked and not link.keys)
+
     def resume_operator(self):
         fault = self.physical_fault()
         if fault:
@@ -554,7 +561,12 @@ class HighbayAdapter(Adapter):
             self.e4_state='RELEASED'
         m.terminal_limit=self.terminal_limit
         was_armed = m.armed
-        speed, steering = m.tick(self.now())
+        now = self.now()
+        if self.modular_stack and m.confirm_identity(now, self.operator_free_for_handback() and not fault and not competing):
+            self.get_logger().info(f'Lane identity reconfirmed from measured paint: {m.recovery_epoch}')
+        speed, steering = m.tick(now)
+        if self.modular_stack and m.reason == 'LANE_IDENTITY_RECONFIRM_REQUIRED' and m.identity_reason:
+            m.reason = m.identity_reason
         if self.measured_path and m.armed and m.state=='WAIT_LANE_RECOVERY':
             can_continue = (m.handoff and not m.range_wait and m.event_station is None
                             and m.range_misses == 0

@@ -82,11 +82,11 @@ class LaneStartWindow:
             self.first_stamp, self.first_receipt = stamp, now
         self.frames += 1
 
-    def blocker(self, now):
+    def blocker(self, now, min_duration=1.):
         if self.last_stamp is None or not -.05 <= now - self.last_stamp <= MAX_AGE:
             return 'STALE_LANE'
-        if (self.frames >= 3 and self.last_stamp - self.first_stamp >= 1.
-                and self.last_receipt - self.first_receipt >= 1. and now >= self.last_receipt):
+        if (self.frames >= 3 and self.last_stamp - self.first_stamp >= min_duration
+                and self.last_receipt - self.first_receipt >= min_duration and now >= self.last_receipt):
             return ''
         return 'WAIT_STABLE_LANE'
 
@@ -151,13 +151,17 @@ def confirmed_other_side(path, x, y):
 class HighbayMission:
     """One authorization per trial; motion/clock faults never automatically rearm."""
     def __init__(self, mode='wait_lane', budget=20., *, profile='commissioning', front=FRONT, rear=REAR,
-                 max_speed=.2, adaptive=False, sign_to_line=0., zero_speed_tolerance=1e-6, recover_lane=False, lidar_mode="clearance"):
+                 max_speed=.2, adaptive=False, sign_to_line=0., zero_speed_tolerance=1e-6, recover_lane=False, lidar_mode="clearance",
+                 obstacle_blind_margin=0.):
         if mode not in ('wait_lane', 'debug_straight') or not .5 <= budget <= 20:
             raise ValueError('Invalid Highbay start mode or travel budget')
         if profile not in ('commissioning','marked_lap') or (profile=='marked_lap' and mode!='wait_lane'):
             raise ValueError('Marked-lap operation requires wait_lane')
         if not all(math.isfinite(v) for v in (front,rear,max_speed,sign_to_line)) or not .05<=max_speed<=1.:
             raise ValueError('Invalid traffic geometry or speed limit')
+        self.obstacle_blind_margin = float(obstacle_blind_margin)
+        if not math.isfinite(self.obstacle_blind_margin) or self.obstacle_blind_margin < 0:
+            raise ValueError("INVALID_OBSTACLE_BLIND_MARGIN")
         if lidar_mode not in ('clearance', 'stop-range') or (lidar_mode == 'stop-range' and profile != 'marked_lap'):
             raise ValueError('Invalid LiDAR mission mode')
         self.lidar_mode = lidar_mode
@@ -393,7 +397,7 @@ class HighbayMission:
         if self.lidar_mode == 'stop-range':
             return ''  # scan freshness is still required by health()
         threshold = .35 + abs(self.speed)*.5 + self.speed**2/(2*.35)
-        if self.scan_obstacle is not None and 0 <= self.scan_obstacle <= threshold:
+        if self.scan_obstacle is not None and 0 <= self.scan_obstacle <= threshold + self.obstacle_blind_margin:
             return 'OBSTACLE_IN_STOPPING_SPACE'
         if self.near_obstacle_station is not None and self.near_obstacle_station-self.travel <= threshold:
             return 'OBSTACLE_IN_STOPPING_SPACE'

@@ -29,6 +29,8 @@ bash scripts/e4.sh build
 | **W** | 请求低速前进，可配合 A/D；松键且路径有效时交回自动 |
 | **S** | 制动并保持；停稳后按 E 恢复 |
 
+断图后松开 **W**，车辆停车等待。原许可有效时，20 秒内重新确认本车道可自动交回。显示 `WAIT_REAUTHORIZE` 时，确认车道、停稳后再按 **E**。
+
 窗口失焦会撤权。结束自驾按 **U**，确认车速为零、空挡且 PACMod 失能。人工驾驶结束由驾驶员停车。在 record 窗口按 **Ctrl+C**，等录包显示 `Finalized` 后再拷贝。
 
 ## 分终端启动与参数
@@ -47,6 +49,7 @@ bash scripts/e4.sh operator
 | `bash scripts/e4.sh stop` | 单独请求停车撤权 |
 | `--model v3` | 切换傍晚模型；快速脚本也接受末尾参数 `v3` |
 | `--stop-sign` | 开启交通停车；确认新停车事件需要视觉和有效牌距 |
+| `--field-outer left` / `right` | 给上述 `stack` 或 `perception` 命令追加此参数可启用场地宽度和外圈交接。按起步行驶方向选侧，12 月 3 日回放用 `left`。`--field-outer off` 仅用固定宽度。 |
 | `--diagnostics` | 保存附加诊断；快速自驾默认启用 |
 | `record lite / vision / fusion` | 状态与指令 / 再加图像和内参 / 再加点云等传感器 |
 | `bash scripts/e4.sh diagnose-session --device cuda-private --model night` | 检查车上私有 GPU 环境 |

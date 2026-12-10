@@ -93,13 +93,13 @@ class QualityCorridor(CorridorGeometry):
                                 local_samples=len(values),local_width_m=width if len(values)>=6 else None,
                                 local_mad_m=mad if len(values)>=6 else None,
                                 whole_width_m=whole_width,whole_mad_m=whole_mad)
-        if len(values)>=6 and self.widths and abs(width-np.median(self.widths))>c.get('width_change_max_m',.3):
+        if len(values)>=6 and self.widths and abs(width-self.lane_width(self.widths))>c.get('width_change_max_m',.3):
             self.latched=True;raise ValueError('WIDTH_CHANGED')
         if not self.width_fresh:
             if len(self.widths)<c.get('width_init_frames',8):raise ValueError('WIDTH_OBSERVATION_TOO_SHORT')
-            return self.widths.copy(),float(np.median(self.widths))
+            return self.widths.copy(),float(self.lane_width(self.widths))
         pending=(self.widths+[width])[-c.get('width_history_frames',180):]
-        estimate=float(np.median(pending))
+        estimate=self.lane_width(pending)
         # Do not divide by sqrt(N): adjacent frames share systematic errors.
         self.pending_radius=max(c.get('width_radius_floor_m',.10),
                                 float(np.percentile(abs(np.asarray(pending)-estimate),95)),
@@ -157,6 +157,9 @@ class QualityCorridor(CorridorGeometry):
             return super().single_target_allowed(center)
         return bool(np.isfinite(center).all() and center[0,0]>0 and radius[0]<=cap)
 
+    def width_uncertainty(self, age):
+        return self.width_radius + self.cfg.get('width_drift_mps', .02) * age
+
     def single_budget(self,stamp,points,candidate,camera):
         """Measure nominal budget without deciding whether driving is allowed."""
         if self.width_radius is None or self.last_dual is None:raise ValueError('WIDTH_HISTORY_UNVERIFIED')
@@ -173,9 +176,7 @@ class QualityCorridor(CorridorGeometry):
         perturbed,valid=self.projector.project(pixel+noise*np.array([[-1,-1],[-1,1],[1,-1],[1,1]]),camera)
         if not valid.all():raise ValueError('SINGLE_PROJECTION_UNCERTAIN')
         observation=max(.02,2*float(np.max(np.linalg.norm(perturbed-ground,axis=1))))
-        drift=self.cfg.get('width_drift_mps',.02)
-        if drift<=0:raise ValueError('INVALID_WIDTH_DRIFT_BOUND')
-        radius=self.width_radius+drift*age
+        radius=self.width_uncertainty(age)
         budget=radius/2+observation
         return dict(single_target_policy=('bounded_current_observation' if self.cfg.get('single_observed_target_max_m') is not None else 'legacy_endpoint_tolerance'),
                     single_observed_target_max_m=self.cfg.get('single_observed_target_max_m'),
@@ -213,7 +214,7 @@ class QualityCorridor(CorridorGeometry):
                     values,arcs,_=near_width_observations(*obs,2*self.cfg.get('width_min_arc_m',1.5))
                     if len(values)<6 or min(arcs)<self.cfg.get('width_min_arc_m',1.5):continue
                     width=float(np.median(values));mad=float(np.median(abs(values-width)))
-                    if mad<=self.cfg.get('width_mad_max_m',.15) and abs(width-np.median(self.widths))<=self.cfg.get('width_change_max_m',.3):
+                    if mad<=self.cfg.get('width_mad_max_m',.15) and abs(width-self.lane_width(self.widths))<=self.cfg.get('width_change_max_m',.3):
                         proposals.append(dict(ids=ids,metric_return=True))
                 except ValueError:continue
             if len(proposals)==1:
@@ -233,7 +234,7 @@ class QualityCorridor(CorridorGeometry):
         if any(by_id[i]['score']<.7 for i in selected):raise ValueError('REACQUISITION_WEAK_BOUNDARY')
         boundaries=[self.boundary(by_id[i]['points'],camera) for i in selected]
         returning=boundaries[1-same[0]]
-        if np.min(np.linalg.norm(returning,axis=1))>self.cfg['lookahead_m']+float(np.median(self.widths)):
+        if np.min(np.linalg.norm(returning,axis=1))>self.cfg['lookahead_m']+float(self.lane_width(self.widths)):
             # A purely distant new fragment cannot determine the current
             # corridor. Preserve it for contradiction checks, but defer its
             # identity instead of demanding nonexistent near width evidence.
@@ -248,7 +249,7 @@ class QualityCorridor(CorridorGeometry):
             out=copy.copy(result);out.update(vision_valid=False,selected=[],reason='NO_SUPPORTED_EGO_PAIR')
             return out
         width=float(np.median(values));mad=float(np.median(abs(values-width)))
-        if mad>self.cfg.get('width_mad_max_m',.15) or abs(width-np.median(self.widths))>self.cfg.get('width_change_max_m',.3):
+        if mad>self.cfg.get('width_mad_max_m',.15) or abs(width-self.lane_width(self.widths))>self.cfg.get('width_change_max_m',.3):
             raise ValueError('REACQUISITION_WIDTH_CONFLICT')
         if selected==self.pending_pair and (not self.pending_measurements or abs(width-np.median(self.pending_measurements))<.12):
             self.pending_count+=1;self.pending_measurements.append(width)
@@ -285,7 +286,7 @@ class QualityCorridor(CorridorGeometry):
             self.side_vote=None;self.side_vote_count=0
             return None
         by_id={b['id']:b for b in result['candidates']}
-        width=float(np.median(self.widths));target=self.cfg['lookahead_m']
+        width=float(self.lane_width(self.widths));target=self.cfg['lookahead_m']
         limit=self.cfg.get('single_target_clamp_m',.5)
         for side,i in self.ids.items():
             b=by_id.get(i)
@@ -348,7 +349,7 @@ class QualityCorridor(CorridorGeometry):
         if self.latched or not self.ids or not self.widths or not result.get('pairs'):
             return None
         by={b['id']:b for b in result.get('candidates',[])}
-        width=float(np.median(self.widths));choices=[]
+        width=float(self.lane_width(self.widths));choices=[]
         for side,identity in self.ids.items():
             if identity not in by or by[identity]['score']<.7:continue
             # A proposed role reversal is not a weak opposite-side return.

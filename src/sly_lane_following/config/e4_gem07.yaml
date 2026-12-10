@@ -2,7 +2,8 @@
 vehicle_id: GEM07
 hardware_verified: true
 max_speed: 0.4
-max_front_steering: 0.25
+max_front_steering: 0.44
+keyboard_front_steering: 0.25  # radians, front wheels
 deadman_button: 4
 stop_brake: 0.7
 shift_brake: 0.7

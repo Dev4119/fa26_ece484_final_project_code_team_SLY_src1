@@ -38,6 +38,12 @@ def make_section(world_path, track, shape, length):
         matrix = np.fromstring(node.find('{*}matrix').text, sep=' ').reshape(4,4)
         intervals = [(entry,paint_end)] if role=='Left' or shape=='blind' else gaps
         holes = [(lo+shift,hi+shift) for lo,hi in intervals for shift in (-track.total,0.,track.total)]
+        if shape == 'field':
+            # Inner stripe gaps on the long right bend and where it opens onto
+            # the return straight. The opposite physical stripe remains intact.
+            # The long bend turns right; the exit turns left. The mesh
+            # stripe on the inside therefore changes at the inflection.
+            holes = [(7., 16.)] if role == 'Left' else [(34., 39.)]
         kept = []
         for i, quad in enumerate(quads):
             # Convert the ends of this stripe segment into route station about
@@ -85,6 +91,26 @@ def make_section(world_path, track, shape, length):
     model.find('link/visual/geometry/mesh/uri').text = visual.as_uri()
     world.remove(include)
     world.append(model)
+    if shape == 'field':
+        from m4_highbay_world import box
+        # Paved neighboring exit; build an actual second corridor alongside
+        # the target lane, opening out from the bend. Scene coordinates never
+        # reach the perception node.
+        def point(station, offset):
+            x,y,yaw=pose_at(track,station)
+            return np.array([x-offset*math.sin(yaw), y+offset*math.cos(yaw)])
+        for i, station in enumerate(np.arange(37., 48., .5)):
+            width = 3.3 * min(1., (station-36.)/5.)
+            for paint in (False, True):
+                offset = 1.65 + width * (1. if paint else .5)
+                a, b = point(station, offset), point(station+.5, offset)
+                angle = math.atan2(*(b-a)[::-1])
+                mid = (a+b)/2
+                z = .225 if paint else .205
+                name = ('adjacent_exit_paint_' if paint else 'adjacent_exit_road_') + str(i)
+                box(world, name, (*mid,z), (np.linalg.norm(b-a)+.02, .085 if paint else width+.12, .004),
+                    '.92 .9 .25 1' if paint else '.16 .16 .16 1')
+                world.findall('model')[-1].find('pose').text = f'{mid[0]} {mid[1]} {z} 0 0 {angle}'
     if shape=='neighbor':
         from m4_highbay_world import box
         x,y,_=pose_at(track,entry+2.)
