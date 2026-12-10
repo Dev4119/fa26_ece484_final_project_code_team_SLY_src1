@@ -1,5 +1,0 @@
-# Dec 3 OAK RGB, measured normals in independent straight and curved segments.
-# Applies only to the GEM07 marked course. See gem07_field_lap_20261210/calibration.json.
-field_width_m: 3.5301
-field_width_radius_m: 0.175
-field_island_turn: true

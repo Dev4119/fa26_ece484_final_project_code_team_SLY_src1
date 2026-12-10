@@ -1,0 +1,58 @@
+gnss_pure_pursuit:
+  ros__parameters:
+    waypoint_file: '/home/gem/molten-core-ws/track_e2.csv'
+    lookahead_m: 3.0
+    wheelbase_m: 1.75
+    loop: true
+    rate_hz: 20.0
+    lane_heading_topic: /gem_lane_control/lane_heading
+    lane_valid_topic: /gem_lane_control/lane_valid
+    target_marker_topic: /gem_lane_control/target_waypoint_marker
+    target_index_topic: /gem_lane_control/target_waypoint_idx
+    target_marker_frame: base_link
+    target_marker_z_m: 0.6
+    use_waypoint_heading: true
+    max_waypoint_heading_error_deg: 110.0
+    min_closest_forward_m: -1.0
+    min_target_forward_m: 0.25
+
+pacmod_lane_controller:
+  ros__parameters:
+    rate_hz: 20.0
+    desired_speed_mps: 1.5
+    max_accel: 0.8
+    min_accel: 0.35
+    min_accel_speed_threshold_mps: 0.3
+    max_brake: 0.5
+    safe_brake: 0.0
+    use_brake: false
+    speed_kp: 0.4
+    speed_ki: 0.15
+    integral_max: 1.0
+    brake_kp: 0.25
+    active_speed_brake: false
+    overspeed_deadband_mps: 0.4
+    ignore_override: false
+    speed_filter_alpha: 0.25
+    accel_rate_up_per_sec: 0.35
+    accel_rate_down_per_sec: 0.8
+    steering_gain: 1.05     # Pure Pursuit already outputs front-wheel angle
+    steering_sign: 1.0
+    max_front_wheel_angle_deg: 24.0
+    steering_velocity_limit: 3.5
+    stale_lane_timeout_sec: 0.5
+    stale_speed_timeout_sec: 0.5
+    require_joystick_deadman: true
+    deadman_buttons: [7]
+    deadman_latch: true
+    lane_heading_topic: /gem_lane_control/lane_heading
+    lane_valid_topic: /gem_lane_control/lane_valid
+    stop_sign_enabled: true
+    stop_sign_distance_topic: /gem_object_perception/traffic_signs/stop_distance_m
+    stop_sign_detected_topic: /gem_object_perception/traffic_signs/detected
+    stop_sign_stop_distance_m: 5.0
+    stop_sign_clear_distance_m: 6.5
+    stop_sign_hold_sec: 2.5
+    stop_sign_cooldown_sec: 6.0
+    stop_sign_timeout_sec: 0.75
+    stop_sign_brake: 0.35

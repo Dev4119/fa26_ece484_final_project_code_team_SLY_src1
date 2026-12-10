@@ -1,0 +1,22 @@
+traffic_sign_detector:
+  ros__parameters:
+    camera_topic: /zed/zed_node/rgb_raw/image_raw_color
+    depth_topic: /zed/zed_node/depth/depth_registered
+    annotated_image_topic: /gem_object_perception/traffic_signs/annotated_image
+    detection_status_topic: /gem_object_perception/traffic_signs/detected
+    stop_detected_topic: /gem_object_perception/traffic_signs/stop_detected
+    stop_distance_topic: /gem_object_perception/traffic_signs/stop_distance_m
+    model_path: ''
+    confidence_threshold: 0.35
+    inference_rate_hz: 5.0
+    image_size: 640
+
+pedestrian_detector:
+  ros__parameters:
+    camera_topic: /zed/zed_node/rgb_raw/image_raw_color
+    annotated_image_topic: /gem_object_perception/pedestrians/annotated_image
+    confidence_threshold: 0.0
+    nms_overlap_threshold: 0.35
+    hit_threshold: 0.0
+    scale: 1.05
+    inference_rate_hz: 5.0

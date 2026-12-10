@@ -1,0 +1,72 @@
+lane_perception:
+  ros__parameters:
+    camera_topic: /zed/zed_node/rgb/image_rect_color
+    camera_info_topic: /zed/zed_node/rgb/camera_info
+    lane_heading_topic: /gem_lane_control/lane_heading
+    lane_valid_topic: /gem_lane_control/lane_valid
+    bev_image_topic: /gem_lane_control/bev_image
+    checkpoint_path: /home/gem/molten-core-ws/mp1-sp26-molten_core/src/mp1/epoch100.pth
+    bev_config_path: ''
+    use_intrinsics_bev: true
+    camera_height_m: 1.2
+    camera_pitch_down_deg: 5.0
+    bev_ground_near_m: 1.5
+    bev_ground_far_m: 8.0
+    bev_ground_width_m: 3.2
+    bev_lateral_offset_m: 0.0
+    bev_output_width: 640
+    bev_output_height: 640
+    show_debug_window: false
+
+cv_lane_perception:
+  ros__parameters:
+    camera_topic: /zed/zed_node/rgb/image_rect_color
+    camera_info_topic: /zed/zed_node/rgb/camera_info
+    lane_heading_topic: /gem_lane_control/lane_heading
+    lane_valid_topic: /gem_lane_control/lane_valid
+    bev_image_topic: /gem_lane_control/bev_image
+    bev_config_path: ''
+    use_intrinsics_bev: true
+    camera_height_m: 1.2
+    camera_pitch_down_deg: 5.0
+    bev_ground_near_m: 1.5
+    bev_ground_far_m: 8.0
+    bev_ground_width_m: 3.2
+    bev_lateral_offset_m: 0.0
+    bev_output_width: 640
+    bev_output_height: 640
+    m_per_px: 0.01015625
+    # White-line detection (HLS)
+    white_l_min: 160
+    white_s_max: 50
+    use_canny: true
+    canny_low: 50
+    canny_high: 150
+    # Heading mode: false = atan(slope) like CNN node; true = Pure Pursuit
+    use_pure_pursuit: true
+    lookahead_m: 1.0
+    wheelbase_m: 1.75
+    show_debug_window: false
+
+pacmod_lane_controller:
+  ros__parameters:
+    rate_hz: 20.0
+    desired_speed_mps: 1.5
+    max_accel: 0.6
+    max_brake: 0.5
+    safe_brake: 0.35
+    speed_kp: 0.4
+    speed_ki: 0.15
+    integral_max: 1.0
+    brake_kp: 0.25
+    steering_gain: 1.0  # Pure Pursuit already outputs front-wheel angle; keep at 1.0
+    steering_sign: 1.0
+    max_front_wheel_angle_deg: 8.0
+    steering_velocity_limit: 1.0
+    stale_lane_timeout_sec: 0.4
+    stale_speed_timeout_sec: 0.5
+    require_joystick_deadman: true
+    deadman_buttons: [6]
+    deadman_latch: true
+    lane_heading_topic: /gem_lane_control/lane_heading
+    lane_valid_topic: /gem_lane_control/lane_valid
