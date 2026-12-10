@@ -78,7 +78,7 @@ if [[ "${1:-}" == "_inside" ]]; then
     resume)
       exec timeout 10s ros2 service call /rosbag2_player/resume rosbag2_interfaces/srv/Resume '{}'
       ;;
-    build) exec colcon build --base-paths src --packages-select sly_lane_following --symlink-install "$@" ;;
+    build) exec colcon build --base-paths src --packages-up-to sly_lane_following --symlink-install "$@" ;;
     lane-offline) exec ros2 run sly_lane_following lane_offline --bag "$bag" "$@" ;;
     lane) exec ros2 run sly_lane_following lane_node --ros-args -p use_sim_time:=true "$@" ;;
     lane-view) exec ros2 run rqt_image_view rqt_image_view /sly/lane/debug_image ;;

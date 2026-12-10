@@ -21,7 +21,7 @@ from std_msgs.msg import Header
 from .footprint import footprint_observation
 from .core import LaneDetector
 from .control import ImageServo
-from .geometry import VisualPurePursuit
+from .geometry import VisualPurePursuit, load_control_config
 from geometry_msgs.msg import PoseStamped
 from ackermann_msgs.msg import AckermannDriveStamped
 from std_srvs.srv import Trigger
@@ -31,10 +31,21 @@ def stamp_ns(header):
     return header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
 
 
+def camera_dict(info):
+    return dict(width=info.width, height=info.height, K=list(info.k), D=list(info.d),
+                distortion_model=info.distortion_model)
+
+
 class LaneNode(Node):
+    node_name = "sly_lane_perception"
+    default_config = "real_bag.yaml"
+    default_control = ""
+    path_only = False
+    load_mask = True
+
     def __init__(self):
-        super().__init__("sly_lane_perception")
-        default = FilePath(get_package_share_directory("sly_lane_following")) / "config/real_bag.yaml"
+        super().__init__(self.node_name)
+        default = FilePath(get_package_share_directory("sly_lane_following")) / "config" / self.default_config
         self.declare_parameter("config", str(default))
         self.declare_parameter("image_topic", "/oak/rgb/image_raw")
         self.declare_parameter("camera_info_topic", "/oak/rgb/camera_info")
@@ -47,10 +58,10 @@ class LaneNode(Node):
             self.config = yaml.safe_load(stream)
         if not isinstance(self.config, dict):
             raise ValueError("Lane config must be a YAML mapping")
-        self.detector = LaneDetector(self.config)
-        self.declare_parameter("control_config", "")
+        self.detector = LaneDetector(self.config, load_mask=self.load_mask)
+        self.declare_parameter("control_config", str(default.parent/self.default_control) if self.default_control else "")
         control_file = self.get_parameter("control_config").value
-        control_cfg = yaml.safe_load(FilePath(control_file).read_text()) if control_file else {}
+        control_cfg = load_control_config(control_file) if control_file else {}
         if control_cfg.get("controller", "image_servo") not in ("pure_pursuit", "image_servo"):
             raise ValueError("Unknown controller")
         self.metric_control = control_cfg.get("controller") == "pure_pursuit"
@@ -83,8 +94,8 @@ class LaneNode(Node):
             from nav_msgs.msg import Odometry
             self.create_subscription(Odometry,'/odom',self.on_speed_feedback,10)
         self.perception_only = self.declare_parameter("perception_only", False).value
-        self.request_pub = self.create_publisher(AckermannDriveStamped, "/sly/control/request", 5) if self.servo and not self.perception_only else None
-        self.create_service(Trigger, "/sly/lane/reset", self.reset_service)
+        self.request_pub = self.create_publisher(AckermannDriveStamped, "/sly/control/request", 5) if self.servo and not self.perception_only and not self.path_only else None
+        self.create_service(Trigger, self.reset_topic, self.reset_service)
         self.declare_parameter("trace_path", "")
         trace_path=self.get_parameter("trace_path").value
         self.trace=open(trace_path,"x",buffering=1) if trace_path else None
@@ -105,13 +116,23 @@ class LaneNode(Node):
         on_pair = self.declare_parameter("process_on_pair", False).value
         self.pair_wakeup = self.create_guard_condition(self.tick) if on_pair else None
         qos = QoSProfile(depth=2 if on_pair else 5, reliability=reliability, durability=DurabilityPolicy.VOLATILE)
+        self.configure_io(qos)
+        self.create_timer(1.0 / 30.0, self.tick)
+
+    reset_topic = "/sly/lane/reset"
+
+    def configure_io(self, qos):
+        self.configure_outputs()
+        self.subscribe_camera(qos)
+
+    def configure_outputs(self):
         self.debug_pub = self.create_publisher(Image, "/sly/lane/debug_image", 2)
         self.status_pub = self.create_publisher(DiagnosticArray, "/sly/lane/status", 5)
         self.path_pub = self.create_publisher(Path, "/sly/lane/local_path", 5)
+
+    def subscribe_camera(self, qos):
         self.create_subscription(Image, self.get_parameter("image_topic").value, self.on_image, qos)
         self.create_subscription(CameraInfo, self.get_parameter("camera_info_topic").value, self.on_info, qos)
-        self.create_timer(1.0 / 30.0, self.tick)
-        self.get_logger().info("Visual Pure Pursuit" if self.metric_control else "Image-space perception/servo; metric path unused")
 
     def on_speed_feedback(self,msg):
         self.speed_feedback=(msg.header.stamp.sec*1000000000+msg.header.stamp.nanosec,float(msg.twist.twist.linear.x))
@@ -125,7 +146,7 @@ class LaneNode(Node):
         return response
 
     def reset(self):
-        self.detector = LaneDetector(self.config)
+        self.detector = LaneDetector(self.config, load_mask=self.load_mask)
         if self.servo: self.servo.reset()
         self.images.clear()
         self.infos.clear()
@@ -196,128 +217,129 @@ class LaneNode(Node):
         if image.header.frame_id != info.header.frame_id:
             self.failure("CAMERA_INFO_FRAME_MISMATCH", image.header)
             return
-        camera = {
-            "width": info.width, "height": info.height,
-            "K": list(info.k), "D": list(info.d),
-            "distortion_model": info.distortion_model,
-        }
         try:
             raw = self.bridge.imgmsg_to_cv2(image, desired_encoding="bgr8")
             self.last_decoded, self.last_header = raw, image.header
-            if (self.metric_control and self.servo.cfg.get('observed_lane_handoff')
-                    and (self.detector.identity_lost or self.servo.corridor.lost_both(stamp,self.detector.cfg['memory_s']))):
-                # Start a fresh geometric acquisition. Never transfer single-side roles
-                # or measured width to a new corridor after losing both identities.
-                self.detector.begin_ego_reacquisition()
-                self.servo.corridor.start_reacquisition()
-            previous_gray, previous_stamp = self.detector.gray_previous,self.detector.last_stamp
-            result = self.detector.process(raw, camera, stamp)
-            if self.metric_control and self.servo.cfg.get('observed_lane_handoff'):
-                current_gray = self.detector.gray_previous
-                from .physical_identity import connect_observed, estimate_motion
-                motions = {}
-                def align_previous(points, source_stamp):
-                    anchor = getattr(self,'last_path_image',None)
-                    image = previous_gray if source_stamp==previous_stamp else (
-                        anchor[1] if anchor and anchor[0]==source_stamp else None)
-                    if image is None or current_gray is None or not 0 < stamp-source_stamp <= 250_000_000:
-                        return None
-                    if source_stamp not in motions:
-                        motions[source_stamp] = estimate_motion(image,current_gray,self.servo.projector,camera,
-                                                                (stamp-source_stamp)/1e9)
-                    motion=motions[source_stamp]
-                    if motion['valid']:
-                        return points @ np.asarray(motion['rotation']) + motion['translation']
-                    return None
-                result['_align_previous'] = lambda points,source: (align_previous(points,source) if source==previous_stamp else None)
-                result['_align_confirmed'] = align_previous
-                result['_paint_groups'] = lambda roles: connect_observed(current_gray,result['candidates'],roles)
-                result['_retired_roles'] = self.detector.retired_roles
-            debug = result.get("debug_image")
-            if debug is None:
-                raise ValueError("LaneDetector.process must return debug_image")
-            if self.servo:
-                if self.adaptive_speed:
-                    from .speed_profile import single_speed_bound
-                    self.servo.cfg['single_speed_bound']=single_speed_bound(self.speed_feedback,self.servo.last_stamp,stamp)
-                control = self.servo.compute(result,raw.shape,stamp,camera) if self.metric_control else self.servo.compute(result,raw.shape,stamp)
-                if result.pop('_align_previous',None) and control.get('valid') and control.get('observation_mode')!='predicted_cached_path':
-                    self.last_path_image=(stamp,current_gray)
-                result.pop('_align_confirmed',None)
-                result.pop('_paint_groups',None)
-                result.pop('_retired_roles',None)
-                if self.detector.reacquiring_ego:
-                    if control.get('valid'):
-                        self.detector.reacquiring_ego=False
-                    elif result.get('vision_valid') and control['reason'] in ('NEW_PAIR_OUTSIDE_HEADING','CURRENT_NEAR_CORRIDOR_CONFLICT'):
-                        self.detector.roles.clear()
-                        self.detector.previous_pair=self.detector.pending_pair=None
-                        self.detector.pending_count=0
-                if control.get('observation_mode')=='predicted_cached_path' and control.get('valid'):
-                    control['speed']=min(control['speed'],.1)
-                    control['reason']='PURE_PURSUIT_CACHED_PATH'
-                if self.shadow:
-                    from .finite_path import FinitePathCache
-                    data = {}
-                    if control.get('valid') and control.get('observation_mode') != 'predicted_cached_path':
-                        self.shadow.observe(stamp*1e-9, control['metric_path'], getattr(self.servo.corridor,'epoch',0))
-                        why = 'MEASURED_PATH'
-                    elif control.get('reason') in FinitePathCache.SUPPORT_FAILURES:
-                        try:
-                            preview = self.shadow.predict(stamp*1e-9)
-                            data = {k:preview[k] for k in ('metric_path','target_rear_m','cache_age_s','cache_travel_m','steering_angle','motion_bound_verified')}
-                            data['original_metric_path'] = self.shadow.reference[1].tolist()
-                            data['rear_axle_motion_xy_yaw'] = preview['cache_pose']
-                            if self.shadow.imu_observation:
-                                data['imu_stamp_frame_yaw_rate'] = self.shadow.imu_observation
-                            why = 'OBSERVATION_ONLY'
-                        except ValueError as error:
-                            why = str(error)
-                    else:
-                        self.shadow.reference = None
-                        why = control.get('reason','CONFLICT')
-                    row = DiagnosticStatus(name='sly/lane/cache_preview',message=why)
-                    row.values = [KeyValue(key=k,value=json.dumps(v)) for k,v in data.items()]
-                    self.preview_pub.publish(DiagnosticArray(header=image.header,status=[row]))
-                result.update({k:control[k] for k in ("metric_valid","metric_reason","metric_path") if k in control})
-                if self.metric_control:
-                    cv2.rectangle(debug,(0,29),(debug.shape[1],57),(0,0,0),-1)
-                    cv2.putText(debug, "GROUND MODEL | "+control["metric_reason"],(10,47),cv2.FONT_HERSHEY_SIMPLEX,.48,(255,255,255),1)
-                    if control.get("valid"):
-                        if control.get('metric_path'):
-                            projected=self.servo.projector.image(control['metric_path'],camera)
-                            cv2.polylines(debug,[np.rint(projected).astype(np.int32)],False,(255,0,255),2)
-                        mode=control.get('observation_mode','dual')
-                        cv2.putText(debug,mode,(10,90),cv2.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
-                        if mode.startswith(('single','mixed')):
-                            cv2.rectangle(debug,(0,0),(debug.shape[1],28),(25,25,25),-1)
-                            cv2.putText(debug,mode.upper()+' | CURRENT PAINT + ESTIMATED WIDTH',(10,21),cv2.FONT_HERSHEY_SIMPLEX,.48,(0,255,255),1)
-                        cv2.circle(debug,tuple(int(v) for v in control["target_pixel"]),7,(255,0,255),2)
-                        cv2.putText(debug,f"Target {control['lookahead_actual_m']:.2f} m | curvature {control['curvature_request']:.3f}",(10,70),cv2.FONT_HERSHEY_SIMPLEX,.48,(255,255,255),1)
-                result['control']=control
-                for key,color in [('near',(255,0,255)),('far',(255,0,255)),('reference_near',(255,255,255)),('reference_far',(255,255,255))]:
-                    if key in control: cv2.circle(debug,tuple(int(v) for v in control[key]),5,color,2)
-                cv2.putText(debug,f"{control['reason']} v={control['speed']:.2f} steer={control['steering_angle']:.3f}",
-                            (10,debug.shape[0]-15),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
-            if self.footprint_pub:
-                try:
-                    roles = getattr(self.servo.corridor, 'ids', {})
-                    self.last_footprint = footprint_observation(result, self.servo.projector, camera, roles)
-                except (ValueError, TypeError, IndexError, KeyError, FloatingPointError, np.linalg.LinAlgError) as exc:
-                    self.last_footprint = {"front_status": "UNKNOWN", "preview_status": "UNKNOWN",
-                                           "detail": str(exc)}
-            if self.trace:
-                self.trace.write(json.dumps({k:v for k,v in result.items() if k != "debug_image"})+"\n")
-            self.publish(result, image.header, debug)
+            self.process_camera_frame(raw, info, stamp, image.header)
         except (ValueError, TypeError, CvBridgeError, cv2.error) as exc:
             self.failure("PROCESSING_ERROR", image.header, detail=str(exc))
+
+    def process_camera_frame(self, raw, info, stamp, header, observed_mask=None):
+        camera = camera_dict(info)
+        if (self.metric_control and self.servo.cfg.get('observed_lane_handoff')
+                and (self.detector.identity_lost or self.servo.corridor.lost_both(stamp,self.detector.cfg['memory_s']))):
+            # Start a fresh geometric acquisition. Never transfer single-side roles
+            # or measured width to a new corridor after losing both identities.
+            self.detector.begin_ego_reacquisition()
+            self.servo.corridor.start_reacquisition()
+        previous_gray, previous_stamp = self.detector.gray_previous,self.detector.last_stamp
+        result = self.detector.process(raw, camera, stamp, observed_mask=observed_mask)
+        if self.metric_control and self.servo.cfg.get('observed_lane_handoff'):
+            current_gray = self.detector.gray_previous
+            from .physical_identity import connect_observed, estimate_motion
+            motions = {}
+            def align_previous(points, source_stamp):
+                anchor = getattr(self,'last_path_image',None)
+                image = previous_gray if source_stamp==previous_stamp else (
+                    anchor[1] if anchor and anchor[0]==source_stamp else None)
+                if image is None or current_gray is None or not 0 < stamp-source_stamp <= 250_000_000:
+                    return None
+                if source_stamp not in motions:
+                    motions[source_stamp] = estimate_motion(image,current_gray,self.servo.projector,camera,
+                                                            (stamp-source_stamp)/1e9)
+                motion=motions[source_stamp]
+                if motion['valid']:
+                    return points @ np.asarray(motion['rotation']) + motion['translation']
+                return None
+            result['_align_previous'] = lambda points,source: (align_previous(points,source) if source==previous_stamp else None)
+            result['_align_confirmed'] = align_previous
+            result['_paint_groups'] = lambda roles: connect_observed(current_gray,result['candidates'],roles)
+            result['_retired_roles'] = self.detector.retired_roles
+        debug = result.get("debug_image")
+        if debug is None:
+            raise ValueError("LaneDetector.process must return debug_image")
+        if self.servo:
+            if self.adaptive_speed:
+                from .speed_profile import single_speed_bound
+                self.servo.cfg['single_speed_bound']=single_speed_bound(self.speed_feedback,self.servo.last_stamp,stamp)
+            control = self.servo.compute(result,raw.shape,stamp,camera,path_only=self.path_only) if self.metric_control else self.servo.compute(result,raw.shape,stamp)
+            if result.pop('_align_previous',None) and control.get('valid') and control.get('observation_mode')!='predicted_cached_path':
+                self.last_path_image=(stamp,current_gray)
+            result.pop('_align_confirmed',None)
+            result.pop('_paint_groups',None)
+            result.pop('_retired_roles',None)
+            if self.detector.reacquiring_ego:
+                if control.get('valid'):
+                    self.detector.reacquiring_ego=False
+                elif result.get('vision_valid') and control['reason'] in ('NEW_PAIR_OUTSIDE_HEADING','CURRENT_NEAR_CORRIDOR_CONFLICT'):
+                    self.detector.roles.clear()
+                    self.detector.previous_pair=self.detector.pending_pair=None
+                    self.detector.pending_count=0
+            if control.get('observation_mode')=='predicted_cached_path' and control.get('valid'):
+                control['speed']=min(control['speed'],.1)
+                control['reason']='PURE_PURSUIT_CACHED_PATH'
+            if self.shadow:
+                from .finite_path import FinitePathCache
+                data = {}
+                if control.get('valid') and control.get('observation_mode') != 'predicted_cached_path':
+                    self.shadow.observe(stamp*1e-9, control['metric_path'], getattr(self.servo.corridor,'epoch',0))
+                    why = 'MEASURED_PATH'
+                elif control.get('reason') in FinitePathCache.SUPPORT_FAILURES:
+                    try:
+                        preview = self.shadow.predict(stamp*1e-9)
+                        data = {k:preview[k] for k in ('metric_path','target_rear_m','cache_age_s','cache_travel_m','steering_angle','motion_bound_verified')}
+                        data['original_metric_path'] = self.shadow.reference[1].tolist()
+                        data['rear_axle_motion_xy_yaw'] = preview['cache_pose']
+                        if self.shadow.imu_observation:
+                            data['imu_stamp_frame_yaw_rate'] = self.shadow.imu_observation
+                        why = 'OBSERVATION_ONLY'
+                    except ValueError as error:
+                        why = str(error)
+                else:
+                    self.shadow.reference = None
+                    why = control.get('reason','CONFLICT')
+                row = DiagnosticStatus(name='sly/lane/cache_preview',message=why)
+                row.values = [KeyValue(key=k,value=json.dumps(v)) for k,v in data.items()]
+                self.preview_pub.publish(DiagnosticArray(header=header,status=[row]))
+            result.update({k:control[k] for k in ("metric_valid","metric_reason","metric_path") if k in control})
+            if self.metric_control:
+                cv2.rectangle(debug,(0,29),(debug.shape[1],57),(0,0,0),-1)
+                cv2.putText(debug, "GROUND MODEL | "+control["metric_reason"],(10,47),cv2.FONT_HERSHEY_SIMPLEX,.48,(255,255,255),1)
+                if control.get("valid"):
+                    if control.get('metric_path'):
+                        projected=self.servo.projector.image(control['metric_path'],camera)
+                        cv2.polylines(debug,[np.rint(projected).astype(np.int32)],False,(255,0,255),2)
+                    mode=control.get('observation_mode','dual')
+                    cv2.putText(debug,mode,(10,90),cv2.FONT_HERSHEY_SIMPLEX,.5,(0,255,255),1)
+                    if mode.startswith(('single','mixed')):
+                        cv2.rectangle(debug,(0,0),(debug.shape[1],28),(25,25,25),-1)
+                        cv2.putText(debug,mode.upper()+' | CURRENT PAINT + ESTIMATED WIDTH',(10,21),cv2.FONT_HERSHEY_SIMPLEX,.48,(0,255,255),1)
+                    if "target_pixel" in control:
+                        cv2.circle(debug,tuple(int(v) for v in control["target_pixel"]),7,(255,0,255),2)
+                        cv2.putText(debug,f"Target {control['lookahead_actual_m']:.2f} m | curvature {control['curvature_request']:.3f}",(10,70),cv2.FONT_HERSHEY_SIMPLEX,.48,(255,255,255),1)
+            result['control']=control
+            for key,color in [('near',(255,0,255)),('far',(255,0,255)),('reference_near',(255,255,255)),('reference_far',(255,255,255))]:
+                if key in control: cv2.circle(debug,tuple(int(v) for v in control[key]),5,color,2)
+            if not self.path_only:
+                cv2.putText(debug,f"{control['reason']} v={control['speed']:.2f} steer={control['steering_angle']:.3f}",
+                        (10,debug.shape[0]-15),cv2.FONT_HERSHEY_SIMPLEX,.5,(255,255,255),1)
+        if self.footprint_pub:
+            try:
+                roles = getattr(self.servo.corridor, 'ids', {})
+                self.last_footprint = footprint_observation(result, self.servo.projector, camera, roles)
+            except (ValueError, TypeError, IndexError, KeyError, FloatingPointError, np.linalg.LinAlgError) as exc:
+                self.last_footprint = {"front_status": "UNKNOWN", "preview_status": "UNKNOWN",
+                                       "detail": str(exc)}
+        if self.trace:
+            self.trace.write(json.dumps({k:v for k,v in result.items() if k != "debug_image"})+"\n")
+        self.publish(result, header, debug)
 
     def failure(self, reason, header=None, image=None, detail=""):
         from .m4_mission import LANE_INPUT_DELAYS
         # A delayed or missing pair cannot refresh geometry. Preserve the last
         # measured identity; actual calibration and clock failures still reset it.
         if reason not in LANE_INPUT_DELAYS:
-            self.detector = LaneDetector(self.config)
+            self.detector = LaneDetector(self.config, load_mask=self.load_mask)
             if self.servo:self.servo.reset()
         header = header if header is not None else Header(stamp=self.get_clock().now().to_msg())
         result = {"vision_valid": False, "reason": reason, "confidence": 0.0, "selected": [], "detail": detail}
@@ -382,11 +404,11 @@ class LaneNode(Node):
             self.last_reason = reason
 
 
-def main(args=None):
+def main(args=None, *, node_type=LaneNode):
     rclpy.init(args=args)
     node = None
     try:
-        node = LaneNode()
+        node = node_type()
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

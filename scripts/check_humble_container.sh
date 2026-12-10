@@ -16,7 +16,7 @@ docker run --rm --network none -e ROS_DOMAIN_ID=97 -e ROS_LOCALHOST_ONLY=1 \
 set -eo pipefail
 mkdir -p /test/src /test/scripts /test/models
 trap '\''cp -r /test/results /out/ 2>/dev/null || true; chown -R "$RESULT_UID:$RESULT_GID" /out'\'' EXIT
-cp -r /source/src/sly_lane_following /test/src/
+cp -r /source/src/sly_lane_interfaces /source/src/sly_lane_following /test/src/
 cp -r /source/gem_ws/src/hardware_drivers/as_drivers/pacmod2_msgs /test/src/
 cp /source/scripts/e4* /test/scripts/
 cp /source/models/enet_v3.pth /test/models/

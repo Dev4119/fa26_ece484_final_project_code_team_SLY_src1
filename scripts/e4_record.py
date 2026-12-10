@@ -12,7 +12,7 @@ from e4_streams import CLOUD, INFO, PAC_CMDS, PAC_REPORTS, RGB
 
 RESERVE = 2 << 30
 LITE = [*PAC_REPORTS, *PAC_CMDS, '/sly/lane/status', '/sly/lane/local_path', '/sly/lane/footprint_status',
-        '/sly/control/request', '/sly/control/status', '/sly/objects/observations', '/sly/objects/raw_candidates',
+        '/sly/lane/path_frame', '/sly/auto/frame', '/sly/control/startup_event', '/sly/control/request', '/sly/control/status', '/sly/objects/observations', '/sly/objects/raw_candidates',
         '/sly/objects/timing', '/sly/objects/model_status', '/sly/session/ready', '/sly/session/alive',
         '/sly/objects/stop_observations', '/sly/objects/branch_status', '/sly/lane/cache_preview']
 PROFILES = {'lite': LITE, 'vision': LITE + [RGB, INFO],

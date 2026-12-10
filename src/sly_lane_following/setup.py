@@ -22,6 +22,9 @@ setup(
     entry_points={
         "console_scripts": [
             "lane_node = sly_lane_following.node:main",
+            "e4_lane_detection = sly_lane_following.e4_lane_detection:main",
+            "e4_centerline = sly_lane_following.e4_centerline:main",
+            "e4_pursuit = sly_lane_following.e4_pursuit:main",
             "lane_offline = sly_lane_following.offline:main",
             "lane_adapter = sly_lane_following.adapter:main",
             "sim_ackermann = sly_lane_following.sim_ackermann:main",

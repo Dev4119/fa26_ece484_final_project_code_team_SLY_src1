@@ -74,14 +74,13 @@ class ObjectObserver(Node):
         ts = stamp_ns(msg)
         gap = None if self.last_image_ns is None else (ts-self.last_image_ns)*1e-6
         self.last_image_ns = ts
-        if not self.infos:
-            self.camera_info_misses += 1
-            return
-        cam = min(self.infos, key=lambda c: abs(ts-stamp_ns(c)))
-        if (cam.header.frame_id != msg.header.frame_id or
+        cam = min(self.infos, key=lambda c: abs(ts-stamp_ns(c)), default=None)
+        if cam is None or (cam.header.frame_id != msg.header.frame_id or
                 (cam.width,cam.height) != (msg.width,msg.height) or abs(stamp_ns(cam)-ts)>100_000_000):
             self.camera_info_misses += 1
-            return
+            if self.platform != 'e4':
+                return
+            cam = None
         scan_midpoint_ns = 50_000_000 if self.platform=='e4' else 0
         cloud = min(self.clouds,key=lambda m:abs(ts-stamp_ns(m)-scan_midpoint_ns)) if self.clouds else None
         with self.busy:
@@ -161,8 +160,8 @@ class ObjectObserver(Node):
         ts = stamp_ns(msg)
         array = DiagnosticArray(header=msg.header, status=list(initial))
         projected = None
-        problem = 'NO_CLOUD'
-        if any(d['class_name']=='stop sign' for d in detections) and cloud is not None:
+        problem = 'NO_CAMERA_INFO' if cam is None else 'NO_CLOUD'
+        if any(d['class_name']=='stop sign' for d in detections) and cloud is not None and cam is not None:
             if abs(ts-stamp_ns(cloud))<=150_000_000:
                 try:
                     projected = project_cloud(cloud,cam,self.platform)

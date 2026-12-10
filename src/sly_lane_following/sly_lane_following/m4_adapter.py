@@ -10,7 +10,7 @@ from ackermann_msgs.msg import AckermannDrive
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from nav_msgs.msg import Path
 from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
 from .adapter import Adapter
@@ -73,7 +73,15 @@ class HighbayAdapter(Adapter):
             geometry=dict(recover_lane=self.profile=='marked_lap',front=float(self.cfg.get('front_from_base_m',1.835)),
                           rear=float(self.cfg.get('rear_axle_to_base_m',1.2904)),
                           sign_to_line=float(self.cfg.get('sign_to_line_m',0.)),zero_speed_tolerance=0.)
-        self.mission = HighbayMission(mode, budget, profile=self.profile,
+        stop_sign = self.declare_parameter('stop_sign',False).value
+        mission_type = HighbayMission
+        if self.modular_stack:
+            if self.platform != 'e4' or self.operator_input != 'operator':
+                raise ValueError('Modular control requires GEM07 operator input')
+            from .gem07_mission import Gem07Mission
+            mission_type = Gem07Mission
+            geometry['stop_sign'] = stop_sign
+        self.mission = mission_type(mode, budget, profile=self.profile,
                                       max_speed=self.declare_parameter('mission_speed_limit',1.).value if self.adaptive else self.cfg.get('max_speed',.2),
                                       adaptive=self.adaptive, lidar_mode=lidar_mode, **geometry)
         self.last_preview = {}
@@ -81,11 +89,15 @@ class HighbayAdapter(Adapter):
         if self.profile == 'marked_lap':
             from ament_index_python.packages import get_package_share_directory
             from pathlib import Path as FilePath
-            import yaml
+            from .geometry import load_control_config
             from .e4_continuation import MeasuredPath, subscribe, subscribe_camera
             filename = 'e4_pure_pursuit.yaml' if self.platform=='e4' else 'sim_pure_pursuit.yaml'
             cfg_path = FilePath(get_package_share_directory('sly_lane_following'))/'config'/filename
-            self.measured_path = MeasuredPath(yaml.safe_load(cfg_path.read_text()))
+            control_config = load_control_config(cfg_path)
+            self.measured_path = MeasuredPath(control_config)
+            if self.modular_stack:
+                from .gem07_mission import CommandSelection
+                self.selection = CommandSelection(self.gate.max_speed, self.gate.max_steering, control_config['steering_rate'])
             if self.platform=='e4':
                 subscribe(self,self.measured_path)
             else:
@@ -95,6 +107,9 @@ class HighbayAdapter(Adapter):
         if self.platform=='e4' and self.operator_input=='terminal' and not self.dry:
             from .terminal_permit import TerminalLink
             self.terminal_link=TerminalLink()
+        if self.modular_stack and not self.dry:
+            from .terminal_permit import OperatorLink
+            self.terminal_link = OperatorLink()
         self.source_timing={}
         self.scan_audit={}
         self.cloud_processing_ms=None
@@ -112,8 +127,12 @@ class HighbayAdapter(Adapter):
             self.create_subscription(Header, '/sly/session/alive', self.on_alive, 5)
         self.frames = {}
         self.travel_history = deque(maxlen=250)
-        self.create_subscription(Path, '/sly/lane/local_path', self.on_path, 10)
-        self.create_subscription(DiagnosticArray, '/sly/lane/status', self.on_lane_status, 10)
+        if self.modular_stack:
+            self.start_window = self.mission.start_window
+            self.create_subscription(String, '/sly/auto/frame', self.on_auto_frame, 1)
+        else:
+            self.create_subscription(Path, '/sly/lane/local_path', self.on_path, 10)
+            self.create_subscription(DiagnosticArray, '/sly/lane/status', self.on_lane_status, 10)
         scan_qos=(QoSProfile(depth=2,reliability=ReliabilityPolicy.RELIABLE)
                   if self.platform=='sim' else qos_profile_sensor_data)
         self.create_subscription(PointCloud2, '/ouster/points' if self.platform=='e4' else '/scan/points', self.on_cloud, scan_qos)
@@ -152,16 +171,39 @@ class HighbayAdapter(Adapter):
             lane = Lane(stamp*1e-9, *row['cmd'], vision,metric,mode,row['path'],epoch)
             self.remember_timing('lane',lane.stamp)
             self.mission.observe_lane(lane)
-            if self.measured_path:
-                if not lane.error() and lane.mode != 'predicted_cached_path' and not self.mission.wait_lane_recovery:
-                    self.measured_path.observe(lane.stamp, lane.path, lane.epoch)
-                elif self.mission.state == 'STOPPED':
-                    self.measured_path.reference = None
+            self.remember_path(lane)
             if self.start_window is not None and not self.mission.armed:
                 self.start_window.observe(lane, self.now())
             self.frames = {s: r for s,r in self.frames.items() if s > stamp}
         elif len(self.frames) > 12:
             del self.frames[min(self.frames)]
+
+    def remember_path(self, lane):
+        if self.measured_path:
+            if not lane.error() and lane.mode != 'predicted_cached_path' and not self.mission.wait_lane_recovery:
+                self.measured_path.observe(lane.stamp, lane.path, lane.epoch)
+            elif self.mission.state == 'STOPPED':
+                self.measured_path.reference = None
+
+    def on_auto_frame(self, msg):
+        from .gem07_mission import decode_auto_frame
+        now = self.now()
+        try:
+            lane = decode_auto_frame(msg.data, self.gate.max_speed, self.gate.max_steering)
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self.mission.invalidate_input('INVALID_AUTO_FRAME')
+            self.measured_path.reference = None
+            self.get_logger().warning(f'Invalid automatic request: {exc}', throttle_duration_sec=2.)
+            return
+        if lane is None or not -.05 <= now-lane.stamp <= .5:
+            return
+        if self.mission.lane is not None and lane.stamp <= self.mission.lane.stamp:
+            return
+        self.remember_timing('lane', lane.stamp)
+        self.mission.observe_lane(lane, now)
+        self.remember_path(lane)
+        if self.mission.armed and not self.mission.start_window.blocker(now):
+            self.start_marker('PATH_READY', source_stamp_s=lane.stamp)
 
     def compatible_partial_frames(self, now):
         """Never cover a reported zero, identity change or geometric contradiction."""
@@ -271,6 +313,13 @@ class HighbayAdapter(Adapter):
         missing_path=False
         path_stamp=None
         try:
+            if self.mission.lidar_mode == 'stop-range' and self.modular_stack:
+                from .stop_range import _MOUNTS
+                stamp = seconds(msg.header.stamp)
+                if msg.header.frame_id.lstrip('/') == _MOUNTS['e4'][0] and msg.width and msg.height and len(msg.data):
+                    if -.05 <= self.now()-stamp <= .5:
+                        self.mission.scan_stamp = max(stamp, self.mission.scan_stamp)
+                return
             if self.mission.lidar_mode == 'stop-range':
                 # Check the Ouster stream without computing any road/ground score.
                 from .stop_range import _MOUNTS, _points
@@ -310,6 +359,9 @@ class HighbayAdapter(Adapter):
         stamp = seconds(msg.header.stamp)
         self.remember_timing('objects',stamp)
         if not -.05 <= self.now()-stamp <= .5:
+            return
+        if self.modular_stack and not self.mission.stop_sign:
+            self.mission.objects(stamp, (), None)
             return
         signs = []
         near_sign_unranged = False
@@ -374,7 +426,7 @@ class HighbayAdapter(Adapter):
         self.mission.objects(stamp, signs, travel, near_sign_unranged=near_sign_unranged)
 
     def permission_held(self):
-        if self.operator_input=='terminal':
+        if self.operator_input in ('terminal','operator'):
             return bool(self.terminal_link and self.terminal_link.connected())
         return super().permission_held()
 
@@ -387,6 +439,8 @@ class HighbayAdapter(Adapter):
         return self.handle_enable(req.data,res)
 
     def handle_enable(self, enable, res, *, local_start=False):
+        if self.modular_stack:
+            return self.operator_enable(enable,res,local_start=local_start)
         if not enable:
             if self.mission.state!='STOPPED':
                 self.mission.stop('OPERATOR_STOP')
@@ -414,16 +468,64 @@ class HighbayAdapter(Adapter):
                     self.set_e4_state('ENABLING')
         return res
 
+    def operator_enable(self, enable, response, *, local_start):
+        m = self.mission
+        if not enable:
+            m.stop('OPERATOR_STOP')
+            if self.terminal_link:
+                self.terminal_link.drop()
+            response.success, response.message = True, m.reason
+            return response
+        if local_start:
+            self.begin_start_attempt()
+        fault = self.physical_fault()
+        if not local_start:
+            fault = 'USE_LOCAL_OPERATOR'
+        elif self.dry:
+            fault = 'OBSERVE_ONLY'
+        elif not fault and (self.ever_armed or self.enabled_report or self.gear != 2):
+            fault = 'REQUIRE_DISABLED_NEUTRAL'
+        if fault:
+            response.success, response.message = False, fault
+        else:
+            response.success, response.message = m.arm(self.now())
+        if local_start:
+            self.start_marker('PERMIT_GRANTED' if response.success else 'PERMIT_REFUSED', reason=response.message)
+            if response.success and not m.start_window.blocker(self.now()):
+                self.start_marker('PATH_READY', source_stamp_s=m.lane.stamp)
+        return response
+
+    def resume_operator(self):
+        fault = self.physical_fault()
+        if fault:
+            return False, fault
+        if not self.terminal_link.braked and not self.mission.auto_reauth:
+            return True, 'ALREADY_ENABLED'
+        if not self.mission.resume(self.now()):
+            return False, 'REQUIRE_FRESH_STATIONARY_FEEDBACK'
+        self.begin_start_attempt()
+        self.start_marker('PERMIT_GRANTED', reason='BRAKE_OR_RECOVERY_RELEASE')
+        if self.mission.lane and not self.mission.start_window.blocker(self.now()):
+            self.start_marker('PATH_READY', source_stamp_s=self.mission.lane.stamp)
+        self.selection.handback = True
+        return True, 'OPERATOR_RESUMED'
+
     def physical_fault(self):
         flags=self.flags()
         if flags['override']:
             return 'MANUAL_OVERRIDE'
         if flags['competing']:
             return 'COMPETING_PUBLISHER'
-        if self.hardware_fault:
+        unarmed_operator = (self.modular_stack and not self.mission.armed
+                            and self.hardware_fault == 'OPERATOR_LOST')
+        if self.hardware_fault and not unarmed_operator:
             return self.hardware_fault
         if not 0<=self.age_clock()-self.feedback_time<=.5:
             return 'STALE_VEHICLE_SPEED'
+        if self.modular_stack:
+            if not -.05 <= self.now()-self.alive_stamp <= .5:
+                return 'SESSION_HEARTBEAT_LOST'
+            return ''
         if self.separate and self.mission.armed:
             if not -.05 <= self.now()-self.alive_stamp <= .5:
                 return 'SESSION_HEARTBEAT_LOST'
@@ -435,12 +537,17 @@ class HighbayAdapter(Adapter):
     def tick(self):
         m = self.mission
         if self.terminal_link:
-            withdrawn=self.terminal_link.poll(self.arm_from_terminal)
+            withdrawn=(self.terminal_link.poll(self.arm_from_terminal, self.resume_operator) if self.modular_stack
+                       else self.terminal_link.poll(self.arm_from_terminal))
             if withdrawn and m.armed:
+                if self.modular_stack:
+                    self.start_marker('PERMIT_WITHDRAWN', reason=withdrawn)
                 m.stop(withdrawn)
         competing = self.competing()
         fault=self.physical_fault() if self.platform=='e4' else ('COMPETING_PUBLISHER' if competing else '')
         if fault and m.armed:
+            if self.modular_stack:
+                self.start_marker('HARDWARE_OR_SESSION_FAULT', reason=fault)
             m.stop(fault)
         if self.platform=='e4' and competing:
             self.ever_armed=False
@@ -469,6 +576,24 @@ class HighbayAdapter(Adapter):
                     m.state, m.out_speed, m.out_steer = 'CACHED_PATH', speed, steering
                 except ValueError as error:
                     self.last_preview = dict(cache_reason=str(error))
+        if self.modular_stack:
+            link = self.terminal_link
+            traffic_blocked = bool(m.manual_blocker(self.now())) or m.state in ('STOP_HOLD','WAIT_STOP_RANGE')
+            speed, steering = self.selection.select(self.now(), m, (speed,steering), link.keys if link else (),
+                                                    bool(link and link.braked), traffic_blocked=traffic_blocked)
+            if m.armed and speed > 0:
+                self.start_marker('POSITIVE_REQUEST', speed_mps=speed)
+                if not self.ever_armed:
+                    # E permits waiting; start the physical sequence only when a
+                    # source actually supplies motion, rechecking neutral at that instant.
+                    if self.enabled_report or self.gear != 2 or abs(self.speed) >= .05:
+                        m.stop('REQUIRE_DISABLED_STATIONARY_NEUTRAL')
+                        speed = steering = 0.
+                    else:
+                        self.ever_armed = self.gate.enabled = True
+                        self.set_e4_state('ENABLING')
+            if not m.armed and link and link.connected():
+                link.drop()
         if was_armed and m.reauth_required and self.terminal_link:
             self.terminal_link.drop()
             if self.start_window:
@@ -491,7 +616,7 @@ class HighbayAdapter(Adapter):
                           operator_input=self.operator_input,keyboard_session=self.keyboard_session,
                           hardware_fault=fault)
             values['inputs_fresh' if self.separate else 'recording_fresh']=self.now()-self.session_stamp<=.5
-            if self.separate and not m.armed:
+            if self.separate and not self.modular_stack and not m.armed:
                 # Display blockers in the order an operator can address them before
                 # opening the permit terminal. The physical permit check still runs on enable.
                 readiness_fault='' if fault=='TERMINAL_LOST' and not self.ever_armed else fault
@@ -504,6 +629,21 @@ class HighbayAdapter(Adapter):
                     or ('RESTART_TRIAL_REQUIRED' if m.state == 'STOPPED' else '')
                     or self.start_window.blocker(self.now())
                     or ('OBSERVE_ONLY' if self.dry else 'AWAIT_OPERATOR'))
+        if self.modular_stack:
+            now = self.now()
+            values.update(command_source=self.selection.source, stop_sign=m.stop_sign, permit_latched=m.armed,
+                          brake_latched=bool(link and link.braked), auto_reauth_required=m.auto_reauth,
+                          range_available=m.range_available(now), scan_stamp_s=m.scan_stamp,
+                          stop_observation_stamp_s=m.objects_stamp,
+                          auto_stamp_s=m.lane.stamp if m.lane else None,
+                          session_alive=-.05 <= now-self.alive_stamp <= .5)
+            if not m.armed:
+                readiness_fault = '' if fault == 'OPERATOR_LOST' and not self.ever_armed else fault
+                values['readiness_reason'] = (readiness_fault or ('REQUIRE_DISABLED_NEUTRAL' if self.ever_armed or self.enabled_report or self.gear != 2 else '')
+                                              or ('VEHICLE_MOVING' if abs(self.speed) >= .05 else '')
+                                              or ('OBSERVE_ONLY' if self.dry else 'AWAIT_OPERATOR'))
+            values['auto_readiness'] = m.start_window.blocker(now) or 'PATH_READY'
+            values['manual_blocker'] = m.manual_blocker(now) or 'NONE'
         if m.recover_lane:
             now = self.now()
             if m.state in ('WAIT_LANE_RECOVERY','CACHED_PATH'):

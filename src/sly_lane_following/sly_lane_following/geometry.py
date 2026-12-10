@@ -4,7 +4,25 @@ Optical axes: right, down, forward. Rear-axle ground axes: forward, left, up.
 CameraInfo K describes the undistorted image produced by core.camera_maps.
 """
 import math
+from pathlib import Path
+
 import numpy as np
+import yaml
+
+
+def load_control_config(path):
+    """Resolve a vehicle profile relative to the steering config, once at startup."""
+    path = Path(path)
+    cfg = yaml.safe_load(path.read_text())
+    if 'speed_limit_profile' in cfg:
+        vehicle = yaml.safe_load((path.parent / cfg['speed_limit_profile']).read_text())
+        limit = vehicle['max_speed']
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
+            raise ValueError('INVALID_VEHICLE_SPEED_LIMIT')
+        cfg['request_speed_limit_m_s'] = limit
+        # The legacy single-boundary travel estimate uses the usable cruise speed.
+        cfg.setdefault('single_speed_bound', min(limit, cfg['speed']))
+    return cfg
 
 
 class GroundProjector:
@@ -353,7 +371,7 @@ class VisualPurePursuit:
         self.steering=0.
         if self.corridor:self.corridor.reset()
 
-    def compute(self, result, shape, stamp, camera):
+    def compute(self, result, shape, stamp, camera, *, path_only=False):
         c=self.cfg
         out=dict(valid=False,speed=0.,steering_angle=0.,reason=result.get('reason','VISION_INVALID'),
                  metric_valid=False,metric_path=[],metric_reason='VISION_INVALID',
@@ -379,12 +397,40 @@ class VisualPurePursuit:
             points,pixels=points[start:end],pixels[start:end]
         if len(points)<2 or np.linalg.norm(np.diff(points,axis=0),axis=1).sum()<.15:
             out.update(reason='GROUND_VIEW_TOO_SHORT',metric_reason='GROUND_VIEW_TOO_SHORT');return out
+        path = dict(extra, valid=True, reason='MODEL_GROUND_PROJECTION',
+                    metric_valid=True, metric_reason='MODEL_GROUND_PROJECTION',
+                    metric_path=points.tolist(), geometry_source=out['geometry_source'],
+                    visible_span_px=float(np.ptp(pixels[:,1])))
+        if path_only:
+            return path
+        control = self.track_metric(path, stamp)
+        if control['valid']:
+            control['target_pixel'] = self.projector.image([control['target_rear_m']],camera)[0].tolist()
+        return control
+
+    def track_metric(self, path, stamp):
+        """Track a supported rear-axle polyline without camera, inference or lane fitting."""
+        c = self.cfg
+        points = np.asarray(path.get('metric_path', []), dtype=float)
+        out = dict(path, valid=False, metric_valid=False, speed=0., steering_angle=0., metric_path=[])
+        if not path.get('valid'):
+            if path.get('metric_reason') != 'GROUND_VIEW_TOO_SHORT':
+                self.steering = 0.
+                self.last_stamp = None
+            return out
+        if (points.ndim != 2 or points.shape[1] != 2 or len(points) < 2
+                or not np.isfinite(points).all() or (points[:,0] <= 0).any()
+                or np.linalg.norm(np.diff(points,axis=0),axis=1).sum()<.15):
+            self.steering = 0.
+            self.last_stamp = None
+            out.update(reason='INVALID_GROUND_PATH', metric_reason='INVALID_GROUND_PATH')
+            return out
         distance=np.linalg.norm(points,axis=1)
         # First forward intersection of the lookahead circle with the observed polyline.
-        target=points[0].copy(); target_pixel=pixels[0].copy()
+        target=points[0].copy()
         requested=c['lookahead_m']
         if requested>distance[0]:
-            target=points[-1].copy();target_pixel=pixels[-1].copy()
+            target=points[-1].copy()
             for i,(a,b) in enumerate(zip(points[:-1],points[1:])):
                 d=b-a;aa=float(d@d);bb=2*float(a@d);cc=float(a@a-requested**2)
                 disc=bb*bb-4*aa*cc
@@ -392,7 +438,7 @@ class VisualPurePursuit:
                 roots=sorted([(-bb-math.sqrt(disc))/(2*aa),(-bb+math.sqrt(disc))/(2*aa)])
                 root=next((v for v in roots if 0<=v<=1),None)
                 if root is not None:
-                    target=a+root*d;target_pixel=self.projector.image([target],camera)[0];break
+                    target=a+root*d;break
         actual=float(np.linalg.norm(target));curvature=2*float(target[1])/(actual*actual)
         desired=math.atan(c['wheelbase']*curvature)
         bounded=float(np.clip(desired,-c['max_steering'],c['max_steering']))
@@ -402,14 +448,18 @@ class VisualPurePursuit:
         filtered=self.steering+dt/(c['smoothing_s']+dt)*(bounded-self.steering)
         self.steering+=float(np.clip(filtered-self.steering,-c['steering_rate']*dt,c['steering_rate']*dt))
         self.last_stamp=stamp
-        out.update(extra)
-        out.update(valid=True,reason='PURE_PURSUIT',speed=float(c['speed']*(c.get('single_speed_scale',.75) if extra.get('observation_mode','').startswith(('single','mixed')) else 1.)/(1+c['turn_slowdown']*abs(self.steering))),
-                   steering_angle=self.steering,target_steering=desired,target_rear_m=target.tolist(),target_pixel=target_pixel.tolist(),
+        cruise = min(c['speed'], c.get('request_speed_limit_m_s', c['speed']))
+        out.update(valid=True,reason='PURE_PURSUIT',speed=float(cruise*(c.get('single_speed_scale',.75) if path.get('observation_mode','').startswith(('single','mixed')) else 1.)/(1+c['turn_slowdown']*abs(self.steering))),
+                   steering_angle=self.steering,target_steering=desired,target_rear_m=target.tolist(),
                    lookahead_requested_m=requested,lookahead_actual_m=actual,curvature_request=curvature,
                    metric_valid=True,metric_reason='MODEL_GROUND_PROJECTION',metric_path=points.tolist(),
-                   visible_span_px=float(np.ptp(pixels[:,1])),sample_span_px=float(np.ptp(pixels[:,1])))
+                   sample_span_px=path.get('visible_span_px', 0.))
+        if 'request_speed_limit_m_s' in c:
+            out.update(nominal_speed_m_s=c['speed'], request_speed_limit_m_s=c['request_speed_limit_m_s'])
         if c.get('adaptive_speed',False):
             from .speed_profile import preview_speed
-            speed,k,reason=preview_speed(points,curvature,out['speed'],extra.get('observation_mode'))
+            speed,k,reason=preview_speed(points,curvature,out['speed'],path.get('observation_mode'))
+            if 'request_speed_limit_m_s' in c:
+                speed = min(speed, cruise)
             out.update(speed=speed,preview_curvature=k,speed_reason=reason,single_speed_bound=c.get('single_speed_bound',c['speed']))
         return out

@@ -6,7 +6,7 @@ from pathlib import Path
 from collections import Counter
 import cv2,numpy as np,yaml
 from sly_lane_following.core import LaneDetector
-from sly_lane_following.geometry import VisualPurePursuit
+from sly_lane_following.geometry import VisualPurePursuit, load_control_config
 from sly_lane_following.real_corridor import QualityCorridor
 from sly_lane_following.offline import bag_images,evaluate_reference
 
@@ -42,7 +42,7 @@ def main():
     if args.bag.resolve() in args.output.resolve().parents:raise ValueError('Output inside input bag')
     args.output.mkdir(parents=True,exist_ok=False);out=args.output
     vc=yaml.safe_load((root/'src/sly_lane_following/config/real_enet.yaml').read_text());vc['enet_checkpoint']=str(root/vc['enet_checkpoint'])
-    cc=yaml.safe_load((root/'src/sly_lane_following/config/e4_pure_pursuit.yaml').read_text())
+    cc=load_control_config(root/'src/sly_lane_following/config/e4_pure_pursuit.yaml')
     det=LaneDetector(vc)
     def controller():
         s=VisualPurePursuit(cc);s.corridor=PreviewCorridor(cc,s.projector);return s

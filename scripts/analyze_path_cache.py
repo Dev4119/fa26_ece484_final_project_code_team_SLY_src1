@@ -6,12 +6,12 @@ from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
 from cv_bridge import CvBridge
 from sly_lane_following.core import LaneDetector,camera_maps
-from sly_lane_following.geometry import VisualPurePursuit
+from sly_lane_following.geometry import VisualPurePursuit, load_control_config
 from sly_lane_following.finite_path import FinitePathCache,PathCommand
 R=Path(__file__).resolve().parents[1];O=R/'results/path_cache_v1';sys.path.insert(0,str(R/'scripts'))
 from analyze_real_stages import PreviewCorridor
 spec=importlib.util.spec_from_file_location('sly_lane_following._before_core',O/'before_core.py');base=importlib.util.module_from_spec(spec);spec.loader.exec_module(base)
-rows=list(map(json.loads,(R/'results/transition_v1/final/frames.jsonl').open()));cam=json.loads((R/'results/stage2/reference/camera.json').read_text());cfg=yaml.safe_load((R/'src/sly_lane_following/config/e4_pure_pursuit.yaml').read_text());vc=yaml.safe_load((R/'src/sly_lane_following/config/real_enet.yaml').read_text());vc['enet_checkpoint']=str(R/vc['enet_checkpoint']);neural=LaneDetector(vc);maps,anchor=camera_maps(cam,(480,768,3));neural.maps=maps;neural.anchor=anchor
+rows=list(map(json.loads,(R/'results/transition_v1/final/frames.jsonl').open()));cam=json.loads((R/'results/stage2/reference/camera.json').read_text());cfg=load_control_config(R/'src/sly_lane_following/config/e4_pure_pursuit.yaml');vc=yaml.safe_load((R/'src/sly_lane_following/config/real_enet.yaml').read_text());vc['enet_checkpoint']=str(R/vc['enet_checkpoint']);neural=LaneDetector(vc);maps,anchor=camera_maps(cam,(480,768,3));neural.maps=maps;neural.anchor=anchor
 bag=Path('/data/gem/oak_front_image');meta=yaml.safe_load((bag/'metadata.yaml').read_text())['rosbag2_bagfile_information'];db=sqlite3.connect((bag/meta['relative_file_paths'][0]).resolve().as_uri()+'?mode=ro',uri=True);iid=db.execute("select id from topics where name='/oak/rgb/image_raw'").fetchone()[0];start=db.execute('select min(timestamp) from messages').fetchone()[0];bridge=CvBridge()
 def raw_for(row):
  target=start+round(row['time_s']*1e9);blob=db.execute('select data from messages where topic_id=? and timestamp between ? and ? order by abs(timestamp-?) limit 1',(iid,target-1000,target+1000,target)).fetchone()[0];msg=deserialize_message(blob,Image);assert msg.header.stamp.sec*10**9+msg.header.stamp.nanosec==row['stamp_ns'];return bridge.imgmsg_to_cv2(msg,'bgr8')

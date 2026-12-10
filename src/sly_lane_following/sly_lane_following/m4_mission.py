@@ -273,6 +273,9 @@ class HighbayMission:
         if self.armed and self._clearance_fault():
             self.stop(self._clearance_fault())
 
+    def reject_lane(self, reason):
+        self.stop(reason)
+
     def observe_lane(self, lane):
         if self.lane and lane.stamp <= self.lane.stamp:
             return
@@ -305,11 +308,11 @@ class HighbayMission:
                     # Retain the original deadline and STOP event while stationary.
                     self.begin_lane_wait('LANE_IDENTITY_RECONFIRM_REQUIRED')
                     return
-                self.stop('LANE_IDENTITY_RECONFIRM_REQUIRED')
+                self.reject_lane('LANE_IDENTITY_RECONFIRM_REQUIRED')
                 return
             if not err and self.wait_lane_recovery:
                 if lane.epoch is None:
-                    self.stop('LANE_IDENTITY_RECONFIRM_REQUIRED')
+                    self.reject_lane('LANE_IDENTITY_RECONFIRM_REQUIRED')
                     return
                 if lane.mode == 'predicted_cached_path':
                     self.begin_lane_wait()
@@ -330,7 +333,7 @@ class HighbayMission:
             self.recovery_count = 0
             self.recovery_first = self.recovery_previous = None
         if err and self.armed and (self.handoff or err != 'NO_START_PATH'):
-            self.stop(err)
+            self.reject_lane(err)
         if not err and lane.mode != 'predicted_cached_path' and not self.wait_lane_recovery:
             self.last_measured_lane = lane.stamp
         self.lane_count = self.lane_count+1 if not err and lane.aligned() else 0

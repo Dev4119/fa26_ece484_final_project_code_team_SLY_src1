@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
-from sly_lane_following.geometry import GroundProjector,VisualPurePursuit
+from sly_lane_following.geometry import GroundProjector,VisualPurePursuit,load_control_config
 
 CFG=yaml.safe_load((Path(__file__).parents[1]/'config/sim_pure_pursuit.yaml').read_text())
 CFG['allow_single_boundary']=False
@@ -62,6 +62,22 @@ def test_e4_uses_its_own_geometry():
  cfg=yaml.safe_load((Path(__file__).parents[1]/'config/e4_pure_pursuit.yaml').read_text())
  assert cfg['wheelbase']==pytest.approx(1.2746+1.2904)
  assert cfg['camera_xyz_rear']==pytest.approx([.535+1.2904,0,1.683+.268])
+
+def test_e4_cruise_obeys_vehicle_limit_before_turn_and_single_side_reductions():
+    cfg = load_control_config(Path(__file__).parents[1]/'config/e4_pure_pursuit.yaml')
+    assert cfg['speed'] == 2.0
+    limit = cfg['request_speed_limit_m_s']
+    assert limit == 0.4
+    class Side:
+        def compute(self, result, stamp, camera):
+            return np.array([[4., .3], [6., .3]]), dict(observation_mode='single_right')
+    servo = VisualPurePursuit(cfg)
+    servo.corridor = Side()
+    result = servo.compute({}, (600, 800), 10**9, CAM)
+    assert result['valid']
+    assert result['nominal_speed_m_s'] == 2.0
+    assert result['speed'] == pytest.approx(limit * cfg['single_speed_scale'] /
+                                           (1 + cfg['turn_slowdown'] * abs(result['steering_angle'])))
 
 def test_bad_extrinsics_rejected():
  with pytest.raises(ValueError):GroundProjector({**CFG,'camera_xyz_rear':[0,0,0]})

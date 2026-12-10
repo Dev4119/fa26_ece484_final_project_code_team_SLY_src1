@@ -4,8 +4,9 @@ set -eo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-help}"
 if [[ "$action" == help ]]; then
-  echo 'Usage: bash scripts/e4.sh devices|stack|record|session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
-  echo 'devices [camera ouster dbw] | stack [--lidar-mode stop-range|clearance] [--model v3|night] [--device cuda-local|cuda-private|cpu] [--observe] [--diagnostics]'
+  echo 'Usage: bash scripts/e4.sh devices|stack|operator|record|session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'devices [camera ouster dbw] | stack [--stop-sign] [--lidar-mode stop-range|clearance] [--model v3|night] [--device cuda-local|cuda-private|cpu] [--observe] [--diagnostics]'
+  echo 'operator (local E/U and W/A/D/S window for stack)'
   echo 'perception [--model v3|night] [--device cuda-local|cuda-private|cpu] [--diagnostics] (official joystick driving)'
   echo 'record lite|vision|fusion [--add /topic] [--exclude /topic]'
   echo 'session [--permit joy|keyboard|terminal] [--observe] [--start-mode wait_lane] [--device cuda|cuda-local|cuda-private|cpu] [--model v3|night]'
@@ -68,7 +69,7 @@ case "$action" in
     fi
     [[ -x /usr/bin/colcon ]] || fail 'System colcon is missing; no packages were installed automatically.'
     # Build with the vehicle system Python; the inference interpreter is explicit.
-    exec /usr/bin/colcon build --base-paths src --packages-select sly_lane_following --symlink-install
+    exec /usr/bin/colcon build --base-paths src --packages-up-to sly_lane_following --symlink-install
     ;;
   repair-gpu) exec bash "$root/scripts/e4_repair_gpu.sh" ;;
   diagnose-session)
@@ -76,6 +77,7 @@ case "$action" in
     exec "$python_bin" "$root/scripts/e4_session.py" --preflight "$@"
     ;;
   devices) exec "$python_bin" "$root/scripts/e4_devices.py" "$@" ;;
+  operator) exec "$python_bin" "$root/scripts/e4_operator.py" ;;
   perception) exec "$python_bin" "$root/scripts/e4_session.py" --perception-only "$@" ;;
   stack)
     check_ros

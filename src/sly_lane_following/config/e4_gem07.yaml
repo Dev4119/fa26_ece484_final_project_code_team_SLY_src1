@@ -1,7 +1,7 @@
-# GEM07 only. These longitudinal values were supplied by the team from its vehicle test.
+# GEM07 only. Brake commands, throttle limit and speed gain come from the team's vehicle test.
 vehicle_id: GEM07
 hardware_verified: true
-max_speed: 0.2
+max_speed: 0.4
 max_front_steering: 0.25
 deadman_button: 4
 stop_brake: 0.7

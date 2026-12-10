@@ -1,4 +1,5 @@
 """One final command outlet. Starts disarmed; hardware defaults to observe-only."""
+import json
 import math
 import time
 from pathlib import Path
@@ -24,6 +25,9 @@ class Adapter(Node):
         self.declare_parameter('adaptive_speed',False)
         self.platform=self.get_parameter('platform').value
         self.dry=self.get_parameter('dry_run').value
+        self.modular_stack = mission_adapter and self.declare_parameter('modular_stack', False).value
+        if self.modular_stack and self.platform != 'e4':
+            raise ValueError('GEM07 modular stack requires platform=e4')
         if mission_adapter:
             self.profile=self.declare_parameter('mission_profile','commissioning').value
             mode=self.declare_parameter('start_mode','wait_lane').value
@@ -51,7 +55,8 @@ class Adapter(Node):
             self.smoother=SmoothSpeed();self.gate.max_speed=1.
             self.create_subscription(Float64,'/sly/control/terminal_speed_limit',self.on_terminal_limit,5)
         self.status_pub=self.create_publisher(DiagnosticArray,'/sly/control/status',5)
-        self.create_subscription(AckermannDriveStamped,'/sly/control/request',self.on_request,5)
+        if not self.modular_stack:
+            self.create_subscription(AckermannDriveStamped,'/sly/control/request',self.on_request,5)
         self.create_service(SetBool,'/sly/control/enable',self.on_enable)
         if self.platform=='sim':
             self.create_subscription(Odometry,'/odom',self.on_odom,10)
@@ -60,6 +65,15 @@ class Adapter(Node):
         else:
             from pacmod2_msgs.msg import VehicleSpeedRpt, GlobalRpt, SystemRptFloat, SystemRptInt
             from pacmod2_msgs.msg import GlobalCmd, SystemCmdFloat, SystemCmdInt, PositionWithSpeed
+            if self.modular_stack:
+                from std_msgs.msg import String
+                from pacmod2_msgs.msg import MotorRpt1
+                self.startup_pub = self.create_publisher(String, '/sly/control/startup_event', 32)
+                self.attempt = 0
+                self.start_markers = set()
+                self.motor_position = None
+                self.motor_received = -math.inf
+                self.create_subscription(MotorRpt1, '/pacmod/brake_motor_rpt_1', self.on_brake_motor, 5)
             self.types=(GlobalCmd,SystemCmdFloat,SystemCmdInt,PositionWithSpeed)
             path=self.get_parameter('hardware_config').value
             if path:self.cfg=yaml.safe_load(Path(path).read_text())
@@ -80,7 +94,7 @@ class Adapter(Node):
             if mission_adapter:
                 self.operator_input=self.declare_parameter('operator_input','joy').value
                 self.keyboard_session=self.declare_parameter('keyboard_session','').value
-            if self.operator_input not in ('keyboard','joy','terminal'):
+            if self.operator_input not in ('keyboard','joy','terminal','operator') or (self.operator_input == 'operator' and not self.modular_stack):
                 raise ValueError('Unknown operator input')
             if self.operator_input=='keyboard':
                 if not self.dry:
@@ -103,6 +117,41 @@ class Adapter(Node):
 
     def now(self):return self.get_clock().now().nanoseconds/1e9
     def age_clock(self):return time.monotonic() if self.platform=='e4' else self.now()
+    def on_brake_motor(self, msg):
+        self.motor_received = self.feedback_receipt(msg)
+        self.motor_position = float(msg.position) if math.isfinite(msg.position) else None
+
+    def begin_start_attempt(self):
+        if self.modular_stack:
+            self.attempt += 1
+            self.start_markers.clear()
+            self.start_marker('OPERATOR_E')
+
+    def start_marker(self, event, **details):
+        if not self.modular_stack or not self.attempt or event in self.start_markers:
+            return
+        from std_msgs.msg import String
+        now = self.age_clock()
+        def feedback_age(stamp):
+            return round(now-stamp, 4) if math.isfinite(stamp) else None
+        payload = dict(attempt=self.attempt, event=event, time=self.now(), phase=self.e4_state,
+                       enabled=self.enabled_report, gear_feedback=self.gear, brake_feedback=self.brake,
+                       vehicle_speed=self.speed if math.isfinite(self.speed) else None,
+                       speed_age_s=feedback_age(self.feedback_time),
+                       feedback_age_s={key: feedback_age(stamp) for key, stamp in self.report_times.items()},
+                       brake_motor_position_rad=self.motor_position,
+                       brake_motor_age_s=feedback_age(self.motor_received), **details)
+        if details.get('reason') == 'COMPETING_PUBLISHER':
+            own = 0 if self.dry else 1
+            conflicts = {}
+            for topic in self.command_topics:
+                endpoints = self.get_publishers_info_by_topic(topic)
+                if len(endpoints) > own:
+                    conflicts[topic] = [e.node_namespace.rstrip('/')+'/'+e.node_name for e in endpoints]
+            payload['publishers'] = conflicts
+        self.start_markers.add(event)
+        self.startup_pub.publish(String(data=json.dumps(payload, allow_nan=False)))
+
     def hardware_ready(self):
         c=self.cfg
         return bool(c.get('hardware_verified')) and all(isinstance(c.get(k),(int,float)) and math.isfinite(c[k]) and 0<c[k]<=1
@@ -122,13 +171,19 @@ class Adapter(Node):
         return self.age_clock()-age if 0<=age<=.5 else -math.inf
     def on_speed(self,m):
         self.speed=float(m.vehicle_speed)
-        self.feedback_time=self.feedback_receipt(m) if m.vehicle_speed_valid else -math.inf
+        self.feedback_time=self.feedback_receipt(m) if m.vehicle_speed_valid and math.isfinite(self.speed) else -math.inf
+        if (self.modular_stack and self.feedback_time != -math.inf and self.gate.enabled
+                and 'THROTTLE_PUBLISHED' in self.start_markers and abs(self.speed) > 0.):
+            self.start_marker('NONZERO_SPEED_FEEDBACK')
     def on_global(self,m):
         self.override=bool(m.override_active);self.enabled_report=bool(m.enabled)
         self.bus_fault=any(getattr(m,k) for k in ('veh_can_timeout','str_can_timeout','brk_can_timeout','usr_can_timeout','user_can_read_errors'))
         self.report_times['global']=self.feedback_receipt(m)
     def report(self,key,m):
-        self.report_times[key]=self.feedback_receipt(m) if math.isfinite(m.output) else -math.inf
+        if not math.isfinite(m.output):
+            self.report_times[key] = -math.inf
+            return
+        self.report_times[key]=self.feedback_receipt(m)
         if key=='brake':self.brake=float(m.output)
         if key=='gear':self.gear=int(m.output)
     def on_joy(self,m):
@@ -167,7 +222,7 @@ class Adapter(Node):
             if self.bus_fault:self.hardware_fault='PACMOD_BUS_FAULT'
             elif any(age-self.report_times.get(k,-math.inf)>.5 for k in ('global','steering','brake','gear')):self.hardware_fault='STALE_PACMOD_FEEDBACK'
             elif not self.dry and not self.permission_held():
-                self.hardware_fault={'keyboard':'KEYBOARD_PERMISSION_LOST','terminal':'TERMINAL_LOST','joy':'DEADMAN_RELEASED'}[self.operator_input]
+                self.hardware_fault={'keyboard':'KEYBOARD_PERMISSION_LOST','terminal':'TERMINAL_LOST','operator':'OPERATOR_LOST','joy':'DEADMAN_RELEASED'}[self.operator_input]
         return dict(override=blocked,competing=self.competing())
     def gate_input(self):
         # Check both source timestamp and independent receipt age.
@@ -226,6 +281,8 @@ class Adapter(Node):
         msg=DiagnosticArray(status=[status]);msg.header.stamp=self.get_clock().now().to_msg();self.status_pub.publish(msg)
     def set_e4_state(self,state):
         self.e4_state=state;self.phase_at=self.age_clock()
+        if self.modular_stack:
+            self.start_marker('PHASE_' + state)
 
     def global_command(self,enabled):
         GlobalCmd=self.types[0]
@@ -247,6 +304,10 @@ class Adapter(Node):
         if self.gate.enabled and self.e4_state=='DRIVING' and (not self.enabled_report or self.gear!=3):
             self.gate.disarm('PACMOD_NOT_READY')
         if self.gate.enabled and self.e4_state in ('ENABLING','BRAKING','SHIFTING') and age-self.phase_at>3.:
+            if self.modular_stack:
+                missing = {'ENABLING':'enable feedback', 'BRAKING':'stationary with brake feedback > 0.5',
+                           'SHIFTING':'forward gear acknowledgement after shift request'}[self.e4_state]
+                self.start_marker('SEQUENCE_TIMEOUT', waiting_for=missing)
             self.gate.disarm('PACMOD_SEQUENCE_TIMEOUT')
         if not self.gate.enabled and self.e4_state not in ('STOPPING','NEUTRAL','DISABLING'):
             self.set_e4_state('STOPPING')
@@ -290,6 +351,9 @@ class Adapter(Node):
                 self.ever_armed=False;self.set_e4_state('IDLE')
         self.pubs['accel'].publish(FloatCmd(command=float(throttle)))
         self.pubs['brake'].publish(FloatCmd(command=float(brake)))
+        if self.modular_stack and throttle > 0.:
+            self.start_marker('THROTTLE_PUBLISHED', throttle=throttle, brake_command=brake,
+                              requested_speed_mps=speed)
 
     def shutdown_e4(self):
         # Best effort for a normal Ctrl+C; process kill/power loss still needs

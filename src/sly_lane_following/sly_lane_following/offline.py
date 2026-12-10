@@ -19,7 +19,7 @@ from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import CameraInfo, Image
 
 from .core import LaneDetector
-from .geometry import VisualPurePursuit
+from .geometry import VisualPurePursuit, load_control_config
 
 
 def stamp(message):
@@ -91,7 +91,7 @@ def main(argv=None):
     out.mkdir(parents=True,exist_ok=True)
     if (out/'frames.jsonl').exists():raise FileExistsError('Choose a new output directory; previous results are preserved')
     config=yaml.safe_load(args.config.read_text());detector=LaneDetector(config)
-    controller=VisualPurePursuit(yaml.safe_load(args.control_config.read_text())) if args.control_config else None
+    controller=VisualPurePursuit(load_control_config(args.control_config)) if args.control_config else None
     dataset=[];next_export=0.;metric_count=0
     if args.export_dataset:(out/'dataset/images').mkdir(parents=True,exist_ok=True)
     provenance=out/'provenance';provenance.mkdir(exist_ok=True)
@@ -105,7 +105,11 @@ def main(argv=None):
             checkpoint=str(checkpoint), sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
             threshold=0.5, preprocessing='gray_letterbox_640x384_v1'), indent=2))
     shutil.copyfile(args.config,provenance/'config.yaml')
-    if args.control_config:shutil.copyfile(args.control_config,provenance/'control.yaml')
+    if args.control_config:
+        shutil.copyfile(args.control_config, provenance/'control.yaml')
+        if 'speed_limit_profile' in controller.cfg:
+            profile = args.control_config.parent / controller.cfg['speed_limit_profile']
+            shutil.copyfile(profile, provenance/profile.name)
     references={}
     if args.reference:
         references={int(f['second']):f for f in json.loads(args.reference.read_text())['frames']}

@@ -36,7 +36,9 @@ def test_observe_does_not_treat_missing_joystick_as_hardware_fault():
     from types import SimpleNamespace
     state=SimpleNamespace(override=False,hardware_fault='',platform='e4',bus_fault=False,
         report_times={k:10. for k in ('global','steering','brake','gear')},
-        joy_time=float('-inf'),deadman=False,dry=True,age_clock=lambda:10.,competing=lambda:False)
+        operator_input='joy',joy_time=float('-inf'),deadman=False,dry=True,
+        age_clock=lambda:10.,competing=lambda:False)
+    state.permission_held = lambda: Adapter.permission_held(state)
     Adapter.flags(state)
     assert state.hardware_fault==''
     state.dry=False

@@ -1,0 +1,217 @@
+"""Independent lane authority and keyboard selection for the modular GEM07 stack."""
+import json
+import math
+
+from .m4_mission import HighbayMission, Lane, LaneStartWindow, MAX_AGE
+
+
+def decode_auto_frame(payload, max_speed, max_steering):
+    """Decode one atomic pursuit result. No diagnostics or companion topic is needed."""
+    data = json.loads(payload)
+    if not isinstance(data, dict) or data.get('frame_id') != 'sly_rear_axle_ground':
+        raise ValueError('AUTO_FRAME_COORDINATES')
+    stamp = data['stamp_ns']
+    if type(stamp) is not int or stamp < 0 or type(data['valid']) is not bool:
+        raise ValueError('AUTO_FRAME_HEADER')
+    if any(not isinstance(data.get(k), str) for k in ('vision', 'metric', 'mode')):
+        raise ValueError('AUTO_FRAME_STATUS')
+    if data.get('epoch') is not None and not isinstance(data['epoch'], str):
+        raise ValueError('AUTO_FRAME_EPOCH')
+    path = data['path']
+    if not isinstance(path, list) or any(not isinstance(p, list) or len(p) != 2 for p in path):
+        raise ValueError('AUTO_FRAME_PATH')
+    speed, steer = data['speed'], data['steering_angle']
+    numbers = (speed, steer, *(v for p in path for v in p))
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in numbers):
+        raise ValueError('NONFINITE_AUTO_FRAME')
+    if not 0 <= speed <= max_speed+1e-6 or abs(steer) > max_steering+1e-6:
+        raise ValueError('AUTO_COMMAND_LIMIT')
+    if stamp == 0:
+        if not data['valid'] and speed == 0. and steer == 0. and not path:
+            return None  # no acquisition yet; never advance the path freshness clock
+        raise ValueError('AUTO_FRAME_HEADER')
+    lane = Lane(stamp*1e-9, speed, steer, data['vision'], data['metric'],
+                data['mode'], tuple(map(tuple, path)), data['epoch'])
+    if data['valid'] != (speed > 0 and not lane.error()):
+        raise ValueError('INCONSISTENT_AUTO_FRAME')
+    return lane
+
+
+class Gem07Mission(HighbayMission):
+    """Reuse traffic/recovery algorithms; the operator lease is independent of vision."""
+    def __init__(self, *args, stop_sign=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.stop_sign = stop_sign
+        self.start_window = LaneStartWindow()
+        self.auto_reauth = False
+
+    def observe_lane(self, lane, receipt):
+        if self.lane is not None and lane.stamp <= self.lane.stamp:
+            return
+        self.start_window.observe(lane, receipt)
+        if lane.error() or not lane.aligned() or lane.epoch is None:
+            self.start_window.frames = 0
+        if not self.handoff:
+            self.lane = lane
+            return
+        super().observe_lane(lane)
+
+    def reject_lane(self, reason):
+        self.begin_lane_wait(reason)
+
+    def invalidate_input(self, reason):
+        # A corrupt frame must not make the previous command appear current.
+        self.lane = None
+        self.start_window = LaneStartWindow()
+        if self.armed:
+            if self.handoff and self.recovery_started is None:
+                self.recovery_started = self.last_measured_lane
+            self.handoff = self.wait_lane_recovery = False
+            if not self.auto_reauth and self.event_station is None:
+                self.state, self.reason = 'WAIT_LANE', reason
+            self.out_speed = self.out_steer = 0.
+
+    def manual_blocker(self, now):
+        fault = self.health(now)
+        if fault and fault != 'STALE_LANE':
+            return fault
+        if self.lidar_mode == 'clearance' and (self.lane is None or self.lane.error()
+                                               or now-self.lane.stamp > MAX_AGE):
+            return 'UNCONFIRMED_FORWARD_SPACE'
+        return ''
+
+    def range_available(self, now):
+        return -.05 <= now - self.scan_stamp <= MAX_AGE
+
+    def objects(self, stamp, signs, travel_at_image, *, near_sign_unranged=False):
+        if not self.stop_sign:
+            self.objects_stamp = max(stamp, self.objects_stamp)
+            return
+        # A delayed observation played alone must not create a stop without the
+        # scanner. Independent matched scans still confirm each new sighting.
+        if not -.15 <= stamp-self.scan_stamp <= MAX_AGE:
+            signs = ()
+        super().objects(stamp, signs, travel_at_image, near_sign_unranged=False)
+
+    def health(self, now):
+        if not -.05 <= now - self.odom_stamp <= MAX_AGE:
+            return 'STALE_ODOMETRY'
+        if self.lidar_mode == 'clearance':
+            if not self.range_available(now):
+                return 'STALE_SCAN'
+            fault = self._clearance_fault()
+            if fault:
+                return fault
+        if self.stop_sign and self.range_available(now) and not -.05 <= now-self.objects_stamp <= MAX_AGE:
+            return 'STALE_OBJECTS'
+        if self.lane is None or not -.05 <= now - self.lane.stamp <= MAX_AGE:
+            return 'STALE_LANE'
+        return ''
+
+    def arm(self, now):
+        if self.armed:
+            return True, 'ALREADY_ENABLED'
+        if not -.05 <= now - self.odom_stamp <= MAX_AGE:
+            return False, 'STALE_ODOMETRY'
+        if abs(self.speed) >= .05:
+            return False, 'VEHICLE_MOVING'
+        self.armed = self.used = True
+        self.still_since = self.stop_zero_speed = None
+        self.hold_duration = 0.
+        self.handoff = self.wait_lane_recovery = self.auto_reauth = False
+        self.recovery_started = self.recovery_reason = self.recovery_epoch = None
+        self.recovery_count = 0
+        self.recovery_first = self.recovery_previous = None
+        self.out_speed = self.out_steer = 0.
+        self.last_tick = now
+        self.state, self.reason = 'WAIT_LANE', 'OPERATOR_ENABLED'
+        return True, self.reason
+
+    def expire_recovery(self):
+        self.auto_reauth = True
+        self.handoff = self.wait_lane_recovery = False
+        self.start_window = LaneStartWindow()
+        self.state, self.reason = 'WAIT_REAUTHORIZE', 'RECOVERY_WINDOW_EXPIRED'
+        return self.wait_output()
+
+    def resume(self, now):
+        if not self.armed or abs(self.speed) >= .05 or not -.05 <= now-self.odom_stamp <= MAX_AGE:
+            return False
+        self.auto_reauth = False
+        self.recovery_started = None
+        return True
+
+    def tick(self, now):
+        if self.armed and not self.handoff:
+            if now < self.last_tick or now - self.last_tick > MAX_AGE:
+                self.stop('CONTROL_CLOCK_DISCONTINUITY')
+                return 0., 0.
+            if self.recovery_started is not None and now-self.recovery_started >= 20.:
+                self.recovery_started = None
+                return self.expire_recovery()
+            if (self.auto_reauth or self.start_window.blocker(now)
+                    or (self.recovery_started is not None and self.lane and self.lane.epoch != self.recovery_epoch)):
+                self.last_tick = now
+                self.state = 'WAIT_REAUTHORIZE' if self.auto_reauth else 'WAIT_LANE'
+                self.reason = ('RECOVERY_WINDOW_EXPIRED' if self.auto_reauth else
+                               self.start_window.blocker(now) or 'LANE_IDENTITY_RECONFIRM_REQUIRED')
+                return self.wait_output()
+            self.handoff = True
+            self.recovery_epoch = self.lane.epoch
+            self.recovery_started = None
+            self.last_measured_lane = self.lane.stamp
+        return super().tick(now)
+
+
+class CommandSelection:
+    """Select axes at the sole actuator outlet. Steering rate applies across handback."""
+    def __init__(self, max_speed, max_steer, steering_rate):
+        self.max_speed = max_speed
+        self.max_steer = max_steer
+        self.steering_rate = steering_rate
+        self.last_steer = self.last_speed = 0.
+        self.stamp = None
+        self.source = 'DISARMED'
+        self.handback = False
+
+    def select(self, now, mission, auto, keys, braked, *, traffic_blocked=False):
+        dt = max(0., min(.1, now-self.stamp)) if self.stamp is not None else 0.
+        self.stamp = now
+        if not mission.armed or braked or traffic_blocked:
+            self.last_speed = 0.
+            self.source = ('DISARMED' if not mission.armed else
+                           'OPERATOR_BRAKE' if braked else 'TRAFFIC_WAIT')
+            self.handback = mission.armed
+            return 0., 0.
+        speed, steer = auto
+        lane = mission.lane
+        current = bool(lane and not lane.error() and -.05 <= now-lane.stamp <= MAX_AGE
+                       and lane.aligned() and mission.handoff and not mission.wait_lane_recovery)
+        if set(keys) & {'W', 'A', 'D'}:
+            self.handback = True
+            if 'W' in keys:
+                desired = min(self.max_speed, mission.terminal_limit)
+                if mission.event_station is not None:
+                    desired = min(desired, speed)
+                speed = min(desired, self.last_speed+.2*dt)
+                if not current:
+                    steer = 0.
+            if set(keys) & {'A', 'D'}:
+                steer = (int('A' in keys)-int('D' in keys))*self.max_steer
+                if 'W' not in keys and abs(mission.speed) < .01 and self.last_speed == 0.:
+                    speed = 0.
+            self.source = 'KEYBOARD' if 'W' in keys else 'KEYBOARD_STEERING'
+        elif self.handback and not current:
+            speed = steer = 0.
+            self.source = 'WAIT_HANDBACK_PATH'
+        else:
+            self.handback = False
+            self.source = 'AUTO' if speed > 0 else 'WAIT_AUTO'
+        self.last_speed = min(self.max_speed, max(0., speed))
+        if not self.last_speed:
+            # PACMod sends no steering command when stopped. Retain the last
+            # positive-speed angle as the origin of the next handback slew.
+            return 0., 0.
+        step = self.steering_rate*dt
+        self.last_steer += max(-step, min(step, steer-self.last_steer))
+        return self.last_speed, self.last_steer

@@ -45,7 +45,7 @@ def curve_x(candidate, rows):
 
 
 class LaneDetector:
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, load_mask=True):
         self.cfg = {**DEFAULTS, **(config or {})}
         self.map_key = self.maps = None
         self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
@@ -53,7 +53,7 @@ class LaneDetector:
         if backend not in ('opencv', 'enet'):
             raise ValueError('UNKNOWN_MASK_BACKEND')
         self.neural_mask = None
-        if backend == 'enet':
+        if backend == 'enet' and load_mask:
             from .neural import NeuralMask
             self.neural_mask = NeuralMask(self.cfg['enet_checkpoint'], self.cfg.get('enet_device', 'cuda'))
         self.reset()
@@ -872,27 +872,39 @@ class LaneDetector:
         self.pending_pair, self.pending_count = None, 0
         return chosen, 'VISION_VALID_PIXELS_ONLY', pairs, rejected
 
-    def process(self, image_bgr, camera, stamp_ns):
+    def configure_image(self, image_bgr, camera):
+        if image_bgr.ndim != 3 or image_bgr.shape[2] != 3 or image_bgr.dtype != np.uint8:
+            raise ValueError('INVALID_IMAGE')
+        key = (camera['width'],camera['height'],tuple(camera['K']),tuple(camera['D']),camera['distortion_model'])
+        if key != self.map_key:
+            self.maps, self.anchor = camera_maps(camera, image_bgr.shape)
+            self.map_key = key
+            self.previous, self.previous_pair = [], None
+        elif image_bgr.shape[:2] != (camera['height'], camera['width']):
+            raise ValueError('CAMERA_INFO_SIZE_MISMATCH')
+
+    def segment(self, image_bgr):
+        rectified = cv2.remap(image_bgr, *self.maps, cv2.INTER_LINEAR)
+        return rectified, self.mask(rectified)
+
+    def process(self, image_bgr, camera, stamp_ns, *, observed_mask=None):
+        """With a supplied mask, image_bgr must already be rectified in CameraInfo K."""
         start = time.perf_counter()
         result = dict(stamp_ns=int(stamp_ns), vision_valid=False, metric_valid=False,
                       metric_reason='NOT_USED_IMAGE_SERVO', coordinate_space='undistorted_image_pixels',
                       candidates=[], selected=[], left=[], right=[], center=[], confidence=0., pairs=[], rejected_pairs=[])
         debug = image_bgr.copy()
         try:
-            if image_bgr.ndim != 3 or image_bgr.shape[2] != 3 or image_bgr.dtype != np.uint8:
-                raise ValueError('INVALID_IMAGE')
             if self.last_stamp is not None and (stamp_ns<=self.last_stamp or (stamp_ns-self.last_stamp)/1e9>self.cfg['reset_gap_s']):
                 self.reset()
             self.last_stamp = stamp_ns
-            key = (camera['width'],camera['height'],tuple(camera['K']),tuple(camera['D']),camera['distortion_model'])
-            if key != self.map_key:
-                self.maps, self.anchor = camera_maps(camera, image_bgr.shape)
-                self.map_key = key
-                self.previous, self.previous_pair = [], None
-            elif image_bgr.shape[:2] != (camera['height'], camera['width']):
-                raise ValueError('CAMERA_INFO_SIZE_MISMATCH')
-            debug = cv2.remap(image_bgr, *self.maps, cv2.INTER_LINEAR)
-            mask = self.mask(debug)
+            self.configure_image(image_bgr, camera)
+            if observed_mask is None:
+                debug, mask = self.segment(image_bgr)
+            else:
+                debug, mask = image_bgr, observed_mask
+                if mask.dtype != np.uint8 or mask.shape != debug.shape[:2]:
+                    raise ValueError('INVALID_LANE_MASK')
             candidates = self.candidates(mask)
             self.associate(candidates, cv2.cvtColor(debug,cv2.COLOR_BGR2GRAY), stamp_ns)
             h,w = image_bgr.shape[:2]

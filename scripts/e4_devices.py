@@ -32,6 +32,7 @@ def devices(names):
     signal.signal(signal.SIGTERM, stop)
     with ExitStack() as files:
         owned = {}
+        reported_exits = set()
         try:
             # Kernel locks also cover the launcher's discovery/startup race.
             locks = {}
@@ -53,21 +54,28 @@ def devices(names):
                     print('REUSE existing publisher', name, flush=True)
                     continue
                 log = files.enter_context((out / (name + '.log')).open('w'))
-                owned[name] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    owned[name] = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                except OSError as exc:
+                    print('DEVICE_START_FAILED', name, str(exc), flush=True)
+                    continue
                 print('START', name, log.name, flush=True)
             next_report = 0.
             while not stopping:
                 rclpy.spin_once(node, timeout_sec=.03)
                 for name, child in owned.items():
-                    if child.poll() is not None:
-                        raise RuntimeError(f'{name} exited {child.returncode}. See {out/name}.log')
+                    if child.poll() is not None and name not in reported_exits:
+                        reported_exits.add(name)
+                        print('DEVICE_EXIT', name, child.returncode, out/(name+'.log'), flush=True)
                 if time.monotonic() < next_report:
                     continue
                 next_report = time.monotonic() + 2.
                 for topic, hz, age, reason in streams.measures():
                     rate = f'{hz:.1f}Hz' if hz is not None else '--Hz'
                     last = f'{age:.3f}s' if age is not None else '--s'
-                    print(topic, reason, rate, 'age', last, flush=True)
+                    recent = streams.samples[topic]
+                    stamp = f'{recent[-1][1]:.6f}' if recent else '--'
+                    print(topic, reason, rate, 'stamp', stamp, 'age', last, flush=True)
         finally:
             for child in owned.values():
                 if child.poll() is None:
