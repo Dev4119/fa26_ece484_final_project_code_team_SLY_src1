@@ -294,6 +294,8 @@ class Session(Node):
                                      hardware_config=CONFIG/'e4_gem07.yaml',diagnostics=str(self.diagnostics).lower(),
                                      independent_recorder=str(self.separate).lower(),
                                      **({'modular_stack':'true','stop_sign':str(self.stop_sign).lower()} if self.modular else {}),
+                                     **({'turn_field_config': str(self.out/'field_control.yaml')}
+                                        if self.modular and getattr(self,'field_outer',None) in ('left','right') else {}),
                                      **({'keyboard_session': self.permit_id} if self.permit_id else {})))
 
     def recording_ready(self):

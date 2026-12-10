@@ -87,6 +87,8 @@ class HighbayAdapter(Adapter):
                                       max_speed=self.declare_parameter('mission_speed_limit',1.).value if self.adaptive else self.cfg.get('max_speed',.2),
                                       adaptive=self.adaptive, lidar_mode=lidar_mode, **geometry)
         self.last_preview = {}
+        self.turn_masks = {}
+        self.pending_fused_lane = None
         self.measured_path = None
         if self.profile == 'marked_lap':
             from ament_index_python.packages import get_package_share_directory
@@ -99,6 +101,16 @@ class HighbayAdapter(Adapter):
             self.measured_path = MeasuredPath(control_config)
             if self.modular_stack:
                 from .gem07_mission import CommandSelection
+                field_config = self.declare_parameter('turn_field_config','').value
+                if field_config:
+                    from sly_lane_interfaces.msg import StampedLaneMask
+                    from .geometry import GroundProjector
+                    from .turn_handback import TurnHandback
+                    field = load_control_config(field_config)
+                    if field.get('field_island_turn'):
+                        self.turn_projector = GroundProjector(field)
+                        self.mission.turn = TurnHandback(float(field['field_width_m']))
+                        self.create_subscription(StampedLaneMask,'/sly/lane/evidence',self.on_turn_paint,2)
                 manual_limit = min(self.gate.max_steering, self.cfg.get('keyboard_front_steering', self.gate.max_steering))
                 self.selection = CommandSelection(self.gate.max_speed, manual_limit, control_config['steering_rate'])
             if self.platform=='e4':
@@ -183,10 +195,37 @@ class HighbayAdapter(Adapter):
 
     def remember_path(self, lane):
         if self.measured_path:
-            if not lane.error() and lane.mode != 'predicted_cached_path' and not self.mission.wait_lane_recovery:
+            if not lane.error() and lane.mode not in ('predicted_cached_path', 'field_turn_reference') and not self.mission.wait_lane_recovery:
                 self.measured_path.observe(lane.stamp, lane.path, lane.epoch)
             elif self.mission.state == 'STOPPED':
                 self.measured_path.reference = None
+
+    def on_turn_paint(self, msg):
+        from .turn_handback import Paint
+        image, camera = msg.mask, msg.camera
+        ts = msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
+        if (msg.reason != 'OK' or camera.header != msg.header or image.header != msg.header
+                or not camera.header.frame_id or camera.k[0] <= 0 or camera.k[4] <= 0
+                or not np.isfinite(camera.k).all() or min(image.height,image.width) == 0
+                or image.encoding != 'mono8' or not 0 <= self.now()-ts*1e-9 <= .5
+                or (camera.width,camera.height) != (image.width,image.height)
+                or image.step < image.width or len(image.data) != image.height*image.step
+                or ts in self.turn_masks):
+            return
+        mask = np.frombuffer(image.data,np.uint8).reshape(image.height,image.step)[:,:image.width]
+        paint = Paint(self.turn_projector,dict(K=list(camera.k)),mask,msg.header.frame_id)
+        self.turn_masks[ts] = paint
+        while len(self.turn_masks)>16:
+            del self.turn_masks[min(self.turn_masks)]
+        if self.pending_fused_lane is not None and self.pending_fused_lane.stamp_ns == ts:
+            lane, self.pending_fused_lane = self.pending_fused_lane, None
+            self.apply_auto_lane(lane,self.now(),paint)
+            return
+        lane = self.mission.lane
+        if lane is not None and lane.stamp_ns == ts:
+            if self.mission.armed and self.mission.handoff and self.operator_free_for_handback() and lane.epoch==self.mission.recovery_epoch:
+                self.mission.turn.record_reference(lane,paint)
+            self.mission.late_turn_paint(lane,self.now(),paint,self.measured_path,self.operator_free_for_handback())
 
     def on_auto_frame(self, msg):
         from .gem07_mission import decode_auto_frame
@@ -194,6 +233,7 @@ class HighbayAdapter(Adapter):
         try:
             lane = decode_auto_frame(msg.data, self.gate.max_speed, self.gate.max_steering)
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self.pending_fused_lane = None
             self.mission.invalidate_input('INVALID_AUTO_FRAME')
             self.measured_path.reference = None
             self.get_logger().warning(f'Invalid automatic request: {exc}', throttle_duration_sec=2.)
@@ -202,8 +242,54 @@ class HighbayAdapter(Adapter):
             return
         if self.mission.lane is not None and lane.stamp <= self.mission.lane.stamp:
             return
+        if self.pending_fused_lane is not None and self.pending_fused_lane.stamp >= lane.stamp:
+            return
+        self.pending_fused_lane = None
+        paint = self.turn_masks.get(lane.stamp_ns)
+        if self.mission.turn and (lane.reference_stamp_ns or lane.outer_stamp_ns or self.mission.turn.outgoing is not None and not lane.error()) and paint is None:
+            self.pending_fused_lane = lane
+            return
+        self.apply_auto_lane(lane,now,paint)
+
+    def apply_auto_lane(self,lane,now,paint):
+        if self.mission.lane is not None and lane.stamp <= self.mission.lane.stamp:
+            return
+        turn=self.mission.turn
+        check_exit=bool(turn and turn.outgoing is not None and not lane.error())
+        if (turn and paint and self.mission.armed and self.mission.handoff and self.operator_free_for_handback()
+                and lane.epoch==self.mission.recovery_epoch):
+            turn.record_reference(lane,paint)
+        if lane.reference_stamp_ns or lane.outer_stamp_ns or check_exit:
+            try:
+                if self.mission.turn is None or paint is None:
+                    raise ValueError('TURN_EVIDENCE_MISSING')
+                if lane.reference_stamp_ns:
+                    if (not self.mission.armed or not self.mission.handoff or self.mission.auto_reauth
+                            or self.mission.identity_input_gap or not self.operator_free_for_handback()
+                            or self.mission.recovery_epoch!=lane.epoch or self.mission.event_station is not None
+                            or self.mission.range_wait or self.mission.range_misses or self.mission.zero_pending is not None
+                            or self.mission.health(now)):
+                        raise ValueError('TURN_REFERENCE_AUTHORITY')
+                    turn.registered_reference(lane,paint,self.measured_path)
+                elif lane.outer_stamp_ns:
+                    turn.fused_turn(lane,paint,self.measured_path)
+                    lane.turn_verified = True
+                    turn.exit_observations=0
+                    turn.outgoing=(lane.stamp_ns,lane.epoch,-1 if lane.mode=='single_left' else 1,np.asarray(lane.path))
+                else:
+                    turn.continue_exit(lane,paint,self.measured_path)
+            except ValueError as exc:
+                if str(exc) == 'TURN_CONTINUITY_EXPIRED' and self.mission.armed:
+                    turn.clear()
+                    self.mission.identity_input_gap = True
+                    self.mission.begin_lane_wait('TURN_CONTINUITY_EXPIRED')
+                lane.speed = lane.steer = 0.
+                self.mission.identity_reason = str(exc)
+                lane.metric = 'NO_RELIABLE_SINGLE_BOUNDARY'
+                lane.current_paint = False
         self.remember_timing('lane', lane.stamp)
-        self.mission.observe_lane(lane, now, motion=self.measured_path, operator_free=self.operator_free_for_handback())
+        self.mission.observe_lane(lane, now, motion=self.measured_path, operator_free=self.operator_free_for_handback(),
+                                  paint=paint)
         self.remember_path(lane)
         if self.mission.armed and not self.mission.start_window.blocker(now):
             self.start_marker('PATH_READY', source_stamp_s=lane.stamp)
@@ -405,7 +491,7 @@ class HighbayAdapter(Adapter):
         elif self.mission.range_wait:
             lane = self.mission.lane
             outside = [sample for box,sample in ranged_boxes if self.near_box and box_overlap(self.near_box,box)
-                       and lane and not lane.error() and lane.mode!='predicted_cached_path'
+                       and lane and not lane.error() and lane.mode not in ('predicted_cached_path','field_turn_reference')
                        and abs(lane.stamp-stamp)<=.15 and abs(sample[2]-stamp)<=.15
                        and confirmed_other_side(lane.path, sample[0]+self.mission.rear, sample[1])]
             if len(outside)==1 and abs(self.speed)<.05:

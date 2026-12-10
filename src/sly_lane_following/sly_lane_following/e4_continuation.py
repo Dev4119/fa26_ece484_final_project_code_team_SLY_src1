@@ -98,6 +98,17 @@ class MeasuredPath:
         c, s = math.cos(yaw), math.sin(yaw)
         return (np.asarray(path)-[x,y]) @ np.array([[c,-s],[s,c]])
 
+    def align_turn(self, source, path, stamp, sign, width):
+        """Compare a measured incoming arc within one lane width of travel."""
+        if not 0 < stamp-source < 5. or not self.samples or stamp-self.samples[-1][0] > .1:
+            raise ValueError('TURN_MOTION_STALE')
+        cache, error = self._integrate(source,path,'turn',stamp,self.cfg.get('verified_cache_motion_bounds'))
+        x,y,yaw = cache.pose
+        if error > .1 or cache.travel > width or not math.radians(2) <= sign*yaw <= math.radians(35):
+            raise ValueError('TURN_MOTION_INCONSISTENT')
+        c,s = math.cos(yaw),math.sin(yaw)
+        return (np.asarray(path)-[x,y]) @ np.array([[c,-s],[s,c]])
+
     def _integrate(self, source, path, epoch, now, bounds):
         samples = list(self.samples)
         start = bisect_right([row[0] for row in samples],source)-1

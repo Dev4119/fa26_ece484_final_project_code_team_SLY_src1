@@ -15,6 +15,7 @@ class IslandTurn:
         self.approach = deque(maxlen=8)
         self.track = None
         self.last_frame = None
+        self.border = None
 
     def observe_lane(self, path, stamp):
         self.track = None
@@ -26,6 +27,87 @@ class IslandTurn:
         # Both the measured path position and its tangent must favor this exit.
         side = int(np.sign(angle)) if abs(angle) >= math.radians(18) and angle*path[0,1] > 0 else 0
         self.approach.append((stamp, side))
+
+    def remember_border(self, result, meta, stamp):
+        """Remember a signed, near, image-clipped stripe from a valid turning path."""
+        self.border = None
+        if (len(self.approach) < 3 or not self.approach[-1][1]
+                or len({side for _, side in self.approach}) != 1):
+            return
+        role = {'single_right':'right', 'single_left':'left'}.get(meta.get('observation_mode'))
+        mask = result.get('_field_mask')
+        key = meta.get('observed_id')
+        if mask is None or role is None:
+            return
+        for line in result['candidates']:
+            if line['id'] != key:
+                continue
+            pts = np.asarray(line['points'], dtype=float)
+            margin = mask.shape[1]*.06
+            at_edge = pts[:,0] >= mask.shape[1]-margin if role == 'right' else pts[:,0] <= margin
+            near = pts[at_edge & (pts[:,1] >= .8*mask.shape[0])]
+            if len(near) >= 4 and np.ptp(near[:,1]) >= 12:
+                self.border = stamp, role, key, near
+            return
+
+    def follow_border(self, result, stamp, camera, geometry, mask):
+        """Match the current clipped stripe to the last signed stripe on shared rows."""
+        prior, self.border = self.border, None
+        if prior is None or not 0 < stamp-prior[0] <= 150_000_000:
+            return None
+        _, role, key, old = prior
+        h,w = mask.shape
+        pad = int(np.ceil(w*.08))
+        x0 = w-pad if role=='right' else 0
+        y0 = int(.78*h)
+        crop = mask[y0:,x0:x0+pad]
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((crop>0).astype('uint8'))
+        old = old[np.argsort(old[:,1])]
+        matches = []
+        for label in range(1,n):
+            x,y,ww,hh,count = stats[label]
+            if count < 24 or not (x+ww == pad if role=='right' else x == 0):
+                continue
+            stripe = []
+            for row in range(y,y+hh):
+                cols = np.flatnonzero(labels[row]==label)
+                if len(cols)<3 or cols[0]==0 or cols[-1]==pad-1:
+                    continue
+                if cols[-1]-cols[0]+1 != len(cols):
+                    break
+                stripe.append((x0+(cols[0]+cols[-1])*.5,y0+row))
+            else:
+                if len(stripe)<8:
+                    continue
+                pts=np.asarray(stripe)
+                both=pts[(pts[:,1]>=old[0,1]) & (pts[:,1]<=old[-1,1])]
+                if len(both)<6 or np.ptp(both[:,1])<8:
+                    continue
+                diff=both[:,0]-np.interp(both[:,1],old[:,1],old[:,0])
+                if np.max(np.abs(diff))<=12 and abs(diff[-1]-diff[0])<=.28*np.ptp(both[:,1]):
+                    matches.append(pts)
+        if len(matches)!=1:
+            return None
+        pixels=matches[0][::-1]
+        self.border=stamp,role,key,pixels
+        # A fresh match can sustain the incoming turn identity without authorizing
+        # a target beyond the visible stripe or extending a cached path.
+        ground, valid = geometry.projector.project(pixels, camera)
+        if not valid.all() or not self.approach:
+            return None
+        direction = self.approach[-1][1]
+        delta = ground[-1] - ground[0]
+        if delta[0] <= 0 or direction * delta[1] < .2 * np.linalg.norm(delta):
+            self.border = None
+            return None
+        self.approach.append((stamp, direction))
+        try:
+            edge,tangent=smooth_boundary(ground)
+        except ValueError:
+            return None
+        side=1 if role=='right' else -1
+        return self.path_on_paint(result,camera,geometry,key,role,side,edge,tangent,pixels,
+                                  'clipped_signed_edge', precise=True)
 
     @staticmethod
     def connected_cap(mask, a, b):
@@ -137,14 +219,102 @@ class IslandTurn:
                     edge, tangent, pixels = extended_edge, normals, extended[:stop]
             except ValueError:
                 pass
+        source = 'connected_end' if joined else 'tracked_paint'
+        original = self.path_on_paint(result, camera, geometry, key, role, turn, edge, tangent, pixels, source)
+        if original is not None:
+            return original
+        # At the rounded end the stripe can occupy many columns in a single row.
+        # Stay on the tracked arm, tracing in its nearward direction only.
+        measured = self.follow_columns(pixels, mask)
+        if measured is None:
+            return self.path_on_paint(result,camera,geometry,key,role,turn,edge,tangent,pixels,
+                                      'tracked_cap_tip', precise=True)
+        ground, valid = geometry.projector.project(measured, camera)
+        if not valid.all():
+            return None
+        try:
+            edge, tangent = smooth_boundary(ground)
+        except ValueError:
+            return None
+        return self.path_on_paint(result, camera, geometry, key, role, turn, edge, tangent,
+                                  measured, 'tracked_cap_columns', precise=True)
+
+    @staticmethod
+    def follow_columns(pixels, mask):
+        """Trace shallow paint to the closest visible part, stopping before the opposite arm."""
+        x, y = pixels[0]
+        far = next((q for q in pixels if np.linalg.norm(q - pixels[0]) >= 10), None)
+        if far is None or abs(far[0]-x) < 7:
+            return None
+        step = 1 if x > far[0] else -1
+        slope = (y-far[1])/abs(x-far[0])
+        if not -.05 <= slope <= 1.25:
+            return None
+        extra = []
+        nearest_row = y
+        for col in range(round(x)+step, mask.shape[1] if step>0 else -1, step):
+            expect = y+slope
+            low, high = max(0, round(expect)-12), min(mask.shape[0], round(expect)+13)
+            hits = np.flatnonzero(mask[low:high,col])+low
+            runs = np.split(hits,np.flatnonzero(np.diff(hits)>1)+1)
+            choices = [r for r in runs if len(r) and r[0]-2 <= expect <= r[-1]+2]
+            if len(choices)!=1:
+                break
+            run = choices[0]
+            if run[0]==low or run[-1]==high-1 or len(run)>16:
+                break
+            mid = (run[0]+run[-1])*.5
+            if abs(mid-expect)>2.5 or mid < nearest_row-1:
+                break
+            nearest_row = max(nearest_row,mid)
+            extra.append((col,mid))
+            if len(extra)>=6:
+                slope=(mid-extra[-6][1])/5
+            y=mid
+        if len(extra)<5:
+            return None
+        # Locate the visible apex before the other arm recedes.
+        heights = np.asarray(extra)[:,1]
+        # The flat top of a rasterized arc has no unique extremum. Use the
+        # middle of its contiguous plateau, avoiding either outgoing branch.
+        peak = int(np.argmax(heights))
+        lo = hi = peak
+        while lo > 0 and heights[lo-1] >= heights[peak]-.5:
+            lo -= 1
+        while hi+1 < len(heights) and heights[hi+1] >= heights[peak]-.5:
+            hi += 1
+        closest = (lo+hi)//2
+        if closest < 4:
+            return None
+        return np.vstack((extra[:closest+1][::-1],pixels))
+
+    @staticmethod
+    def path_on_paint(result, camera, geometry, key, role, turn, edge, tangent, pixels, source, precise=False):
+        width = geometry.site_width
         center = edge + turn*width/2*np.column_stack((-tangent[:,1], tangent[:,0]))
+        if precise:
+            # Interpolate only along the measured segments before clipping at the
+            # support radius, so the boundary of the circle is not rounded to a knot.
+            arc = np.r_[0.,np.cumsum(np.linalg.norm(np.diff(edge,axis=0),axis=1))]
+            if arc[-1] < .30:
+                return None
+            samples = np.linspace(0.,arc[-1],1+int(np.ceil(arc[-1]/.035)))
+            edge,center = [np.column_stack([np.interp(samples,arc,curve[:,k]) for k in (0,1)])
+                           for curve in (edge,center)]
         radius = np.linalg.norm(center,axis=1)
         cap = geometry.cfg['single_observed_target_max_m']
         inside = (radius<=cap) & (np.linalg.norm(edge,axis=1)<=cap)
         indices = np.flatnonzero(inside)
-        for run in np.split(indices,np.flatnonzero(np.diff(indices)!=1)+1):
+        breaks = np.diff(indices)!=1
+        if precise:
+            # Local normal offsets can fold at a tight apex. Keep only a
+            # contiguous, forward-directed arc with measured support throughout.
+            breaks |= np.diff(center[indices,0]) <= 0
+        for run in np.split(indices,np.flatnonzero(breaks)+1):
             path = center[run]
             if len(path) < 4 or np.any(np.diff(path[:,0]) <= 0) or np.linalg.norm(path[-1]-path[0]) < .30:
+                continue
+            if source.startswith('tracked_cap') and turn*(path[-1,1]-path[0,1]) <= 0:
                 continue
             observations = [*result['candidates'], dict(id=key,score=1.,points=pixels)]
             evidence = near_evidence(observations,path,width,geometry.projector,camera,cap)
@@ -153,7 +323,7 @@ class IslandTurn:
             return path, dict(observation_mode='single_'+role, observed_id=key, observed_role=role,
                               observed_pixels=pixels.tolist(), lane_width_m=width, width_updated=False, width_radius_m=geometry.site_radius,
                               reliable_forward_end_m=float(path[-1,0]), selection='observed_island_turn',
-                              turn_evidence='connected_end' if joined else 'tracked_paint')
+                              turn_evidence=source)
         return None
 
 

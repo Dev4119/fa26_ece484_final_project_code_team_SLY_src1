@@ -257,6 +257,10 @@ class LaneNode(Node):
             result['_retired_roles'] = self.detector.retired_roles
         if observed_mask is not None and self.metric_control and self.servo.cfg.get("field_island_turn"):
             result["_field_mask"] = observed_mask
+            motion = getattr(self, 'island_motion', None)
+            if motion is not None:
+                from .island_handoff import align_paint
+                result['_field_motion'] = lambda path, source: align_paint(motion, path, source, stamp, self.servo.cfg['field_width_m'])
         debug = result.get("debug_image")
         if debug is None:
             raise ValueError("LaneDetector.process must return debug_image")
@@ -265,9 +269,10 @@ class LaneNode(Node):
                 from .speed_profile import single_speed_bound
                 self.servo.cfg['single_speed_bound']=single_speed_bound(self.speed_feedback,self.servo.last_stamp,stamp)
             control = self.servo.compute(result,raw.shape,stamp,camera,path_only=self.path_only) if self.metric_control else self.servo.compute(result,raw.shape,stamp)
-            if result.pop('_align_previous',None) and control.get('valid') and control.get('observation_mode')!='predicted_cached_path':
+            if result.pop('_align_previous',None) and control.get('valid') and control.get('observation_mode') not in ('predicted_cached_path', 'field_turn_reference'):
                 self.last_path_image=(stamp,current_gray)
             result.pop('_field_mask',None)
+            result.pop('_field_motion', None)
             result.pop('_align_confirmed',None)
             result.pop('_paint_groups',None)
             result.pop('_retired_roles',None)

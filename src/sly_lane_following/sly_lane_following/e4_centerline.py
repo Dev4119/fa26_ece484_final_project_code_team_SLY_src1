@@ -21,6 +21,21 @@ class CenterlineNode(LaneNode):
 
     def configure_io(self, qos):
         self.configure_outputs()
+        self.island_motion = None
+        if (self.servo and self.servo.cfg.get('field_island_turn') and
+                self.servo.cfg.get('geometry_source') == 'official_e4_and_depthai_nominal_no_eeprom'):
+            from .e4_continuation import MeasuredPath, subscribe
+            self.island_motion = self.shadow
+            if self.island_motion is None:
+                memory = MeasuredPath(self.servo.cfg)
+                try:
+                    subscribe(self, memory)
+                except ModuleNotFoundError as exc:
+                    if exc.name != 'pacmod2_msgs':
+                        raise
+                    self.get_logger().warning('PACMod messages unavailable for island boundary handoff')
+                else:
+                    self.island_motion = memory
         self.source_epoch = uuid4().hex
         self.path_frames = self.create_publisher(String, '/sly/lane/path_frame', 2)
         self.create_subscription(StampedLaneMask, '/sly/lane/evidence', self.on_evidence, 1)
@@ -73,7 +88,7 @@ class CenterlineNode(LaneNode):
         generation = getattr(self.servo.corridor, 'epoch', 0)
         epoch = f'{self.source_epoch}:{generation}'
         control = result.get('control', {})
-        if control.get('metric_valid') and control.get('observation_mode') != 'predicted_cached_path':
+        if control.get('metric_valid') and control.get('observation_mode') not in ('predicted_cached_path', 'field_turn_reference'):
             sides = getattr(self.servo.corridor, 'ids', dict(zip(('left', 'right'), result.get('selected', []))))
             if control.get('resolved_pair'):
                 sides = dict(zip(('left', 'right'), control['resolved_pair']))
@@ -89,6 +104,14 @@ class CenterlineNode(LaneNode):
                 candidates, roles, self.servo.projector,
                 self.current_camera, self.current_mask, self.detector.cfg['row_step'])
         frame = path_frame(stamp_ns(header), header.frame_id, result, epoch)
+        if control.get('turn_evidence') == 'motion_matched_island':
+            frame['handoff_evidence'] = dict(current_side=control['observed_role'],
+                                             opposite_observation_ns=control['opposite_observation_ns'])
+        if frame['valid'] and frame['mode']=='field_turn_reference':
+            frame['source']='registered_reference'
+            frame['reference_stamp_ns']=control['reference_stamp_ns']
+            frame['epoch']=f"{self.source_epoch}:{control['reference_epoch']}"
+            frame['observed_paint_x_m']={}
         if debug is not None and frame['valid'] and self.debug_pub.get_subscription_count():
             self.debug_frames[frame['stamp_ns']] = (header, self.current_camera, debug)
             while len(self.debug_frames) > 3:

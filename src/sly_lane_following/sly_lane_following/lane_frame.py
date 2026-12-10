@@ -80,7 +80,7 @@ class PathFollower:
                     metric_path=frame['path'] if valid else [], observation_mode=frame['mode'])
         control = self.servo.track_metric(path, stamp)
         speed = control['speed']
-        if frame['mode'] == 'predicted_cached_path':
+        if frame['mode'] in ('predicted_cached_path','field_turn_reference'):
             speed = min(speed, .1)
         if not math.isfinite(speed) or not math.isfinite(control['steering_angle']):
             raise ValueError('INVALID_LANE_COMMAND')

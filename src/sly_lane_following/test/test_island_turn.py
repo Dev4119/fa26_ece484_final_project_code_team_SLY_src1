@@ -61,3 +61,28 @@ def test_gem07_auto_steering_limit_agrees_at_both_interfaces(sign):
     msg['steering_angle']=sign*(limit+.01)
     with pytest.raises(ValueError,match='AUTO_COMMAND_LIMIT'):
         decode_auto_frame(json.dumps(msg),vehicle['max_speed'],limit)
+
+
+@pytest.mark.parametrize('mirror', [False, True])
+def test_cap_trace_stops_at_paint_gap_and_works_in_both_directions(mirror):
+    yy,xx=np.indices((70,128))
+    ridge=30+np.rint(.22*(xx-38))
+    mask=np.where((abs(yy-ridge)<=2) & (xx>=20) & (xx<=90),255,0).astype(np.uint8)
+    mask[:,63:66]=0
+    seed=np.array([[40.,30.],[35.,29.],[28.,28.],[22.,26.]])
+    if mirror:
+        mask=mask[:,::-1].copy()
+        seed[:,0]=mask.shape[1]-1-seed[:,0]
+    result=IslandTurn.follow_columns(seed,mask)
+    assert result is not None
+    added=result[:-len(seed)]
+    cols=added[:,0] if not mirror else mask.shape[1]-1-added[:,0]
+    assert np.all((cols>40)&(cols<63))
+    assert np.all(mask[np.rint(added[:,1]).astype(int),added[:,0].astype(int)])
+
+
+def test_border_witness_expires_without_fresh_current_paint():
+    tracker=IslandTurn()
+    tracker.border=(100,'right',7,np.array([[20,20],[24,26],[28,32],[32,38]]))
+    assert tracker.follow_border({},200_000_100,None,None,None) is None
+    assert tracker.border is None

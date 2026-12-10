@@ -7,6 +7,7 @@ from .geometry import smooth_boundary
 from .handoff import near_evidence, relative_to_path
 from .observed_corridor import ObservedCorridor, SUPPORT_FAILURES, agreement
 from .turn_recovery import IslandTurn
+from .island_handoff import IslandHandoff
 
 
 def signed_separation(edge, reference):
@@ -72,6 +73,7 @@ class FieldCorridor(ObservedCorridor):
         self.downstream_pair = None
         self.field_diagnostic = {}
         self.island = IslandTurn() if self.cfg.get("field_island_turn") else None
+        self.island_handoff = IslandHandoff() if self.island else None
 
     def lane_width(self, observations):
         return self.site_width
@@ -213,11 +215,11 @@ class FieldCorridor(ObservedCorridor):
         return curves
 
     def start_reacquisition(self):
-        witness = self.island
+        witness, handoff = self.island, self.island_handoff
         super().start_reacquisition()
         # A fresh ego-pair search forgets lane IDs. An observed island end
         # can still be associated by geometry until its own timestamps expire.
-        self.island = witness
+        self.island, self.island_handoff = witness, handoff
 
     def compute(self, result, stamp, camera):
         curves = self.perimeter(result, stamp, camera)
@@ -231,14 +233,33 @@ class FieldCorridor(ObservedCorridor):
             if (self.island is None or mask is None or str(exc) not in recoverable
                     or self.field_diagnostic.get('adjacency') == 'ambiguous'):
                 raise
+            clipped = self.island.follow_border(frame, stamp, camera, self, mask)
             alternative = self.island.recover(frame, stamp, camera, self, mask)
+            if alternative is None:
+                alternative = clipped
+            new_arm = self.island_handoff.update(frame, stamp, self, camera)
+            ref=self.island_handoff.reference
+            alternative=ref.select(alternative,new_arm,stamp,frame.get('_field_motion'),self.cfg['lookahead_m'])
+            if alternative is None:
+                alternative = self.island_handoff.registered_inner(frame, stamp, self, camera)
+            if alternative is None:
+                alternative=ref.consume(frame,stamp,self,camera)
             if alternative is None:
                 raise
             path, meta = alternative
             self.validate_selected_path(frame, path, meta, camera)
+            if meta.get('observed_role'):
+                ref.remember_station(stamp,path,meta['observed_role'],self.cfg['lookahead_m'])
+            if meta.get('turn_evidence') not in ('motion_matched_island', 'registered_inner_paint','registered_reference','registered_station'):
+                self.island_handoff.observe_inner(stamp, path, meta, self, camera)
             return path, meta
         if self.island is not None:
             self.island.observe_lane(path, stamp)
+            self.island.remember_border(frame, meta, stamp)
+            approach = self.island.approach
+            sign = approach[-1][1] if len(approach) >= 3 and len({item[1] for item in approach}) == 1 else 0
+            self.island_handoff.observe(stamp, path, sign, frame, camera, self, meta)
+            self.island_handoff.update(frame, stamp, self, camera)
         return path, meta
 
     def downstream_role(self, result, current, anchor, old, by, stamp):
@@ -434,6 +455,9 @@ class FieldCorridor(ObservedCorridor):
             direction = -1 if self.outer_side == 'left' else 1
             if signed is not None and abs(signed-direction*self.site_width/2) > self.cfg['width_change_max_m']:
                 raise ValueError('FIELD_EXIT_WRONG_CORRIDOR')
+        if meta.get('observation_mode') == 'field_turn_reference':
+            meta['field_perimeter'] = diag.copy()
+            return  # A registered prefix supplies a target, not a new boundary identity.
         self.anchor_role = None
         self.last_signed = set()
         if self.outer_side != 'off':

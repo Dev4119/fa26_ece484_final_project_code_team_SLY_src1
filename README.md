@@ -1,8 +1,10 @@
 # Team SLY — ECE484 GEM Final Project
 
-## GEM07 场地巡线 · 12 月 10 日真实回放基线
+## GEM07 场地巡线 · 右转入口
 
-12 月 3 日人工驾驶主包共有 4,536 帧。新版在其中 4,173 帧生成有效跟踪目标。右转入口比上一版多恢复 153 帧，入口最初仍有 2.733 秒无目标。此版本的实车闭环整圈仍待验证。[逐段回放指标](results/milestone4_stop_sign/gem07_turn_recovery_20261210/comparison.json) · [GEM07 进度](GEM07_STARTUP_AI_ZH.md) · [实车指令](E4_QUICKSTART_ZH.md)
+12 月 3 日主包 86–96 秒的 300 帧中，右转交接改造后有 287 帧给出目标。模拟执行端的零速请求累计由 3.65 秒降至 1.45 秒，左支反例均被拒绝。新版整圈和实车自主入弯仍待验证。场地巡线的启动参数见实车指南。
+
+[实车指令](E4_QUICKSTART_ZH.md) · [最新局部对照](results/milestone4_stop_sign/gem07_turn_reference_20261210/summary.json) · [上一版整圈回放](results/milestone4_stop_sign/gem07_turn_recovery_20261210/comparison.json) · [GEM07 进度](GEM07_STARTUP_AI_ZH.md)
 
 ## Milestone 4 · 先前版本的 Highbay 两圈
 

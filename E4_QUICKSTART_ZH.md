@@ -12,7 +12,7 @@ bash scripts/e4.sh build
 
 ## 快速测试与录包
 
-在仓库根目录任选一条。默认使用 night 模型、私有 CUDA 环境，并自动开启 fusion 录包。
+在仓库根目录任选一条。快速脚本使用通用巡线、night 模型和私有 CUDA 环境，自动开启 fusion 录包。
 
 | 目的 | 命令 |
 |---|---|
@@ -33,13 +33,13 @@ bash scripts/e4.sh build
 
 窗口失焦会撤权。结束自驾按 **U**，确认车速为零、空挡且 PACMod 失能。人工驾驶结束由驾驶员停车。在 record 窗口按 **Ctrl+C**，等录包显示 `Finalized` 后再拷贝。
 
-## 分终端启动与参数
+## 场地巡线（四终端）
 
-各终端先 `cd ~/sly_public`。下列四条各占一个终端。
+测试圆环右转交接时使用以下四个终端，各终端先 `cd ~/sly_public`。示例按 12 月 3 日起步方向选择左侧外圈。
 
 ```bash
 bash scripts/e4.sh devices
-bash scripts/e4.sh stack --model night --device cuda-private
+bash scripts/e4.sh stack --model night --device cuda-private --field-outer left
 bash scripts/e4.sh record fusion
 bash scripts/e4.sh operator
 ```
@@ -49,7 +49,8 @@ bash scripts/e4.sh operator
 | `bash scripts/e4.sh stop` | 单独请求停车撤权 |
 | `--model v3` | 切换傍晚模型；快速脚本也接受末尾参数 `v3` |
 | `--stop-sign` | 开启交通停车；确认新停车事件需要视觉和有效牌距 |
-| `--field-outer left` / `right` | 给上述 `stack` 或 `perception` 命令追加此参数可启用场地宽度和外圈交接。按起步行驶方向选侧，12 月 3 日回放用 `left`。`--field-outer off` 仅用固定宽度。 |
+| `--field-outer left` / `right` | 按起步行驶方向选外圈侧。用于 `stack` 或 `perception`，启用场地宽度和弯道交接。 |
+| `--field-outer off` | 仅用场地宽度。省略此参数使用通用巡线。 |
 | `--diagnostics` | 保存附加诊断；快速自驾默认启用 |
 | `record lite / vision / fusion` | 状态与指令 / 再加图像和内参 / 再加点云等传感器 |
 | `bash scripts/e4.sh diagnose-session --device cuda-private --model night` | 检查车上私有 GPU 环境 |

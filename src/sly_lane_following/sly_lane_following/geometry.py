@@ -25,6 +25,22 @@ def load_control_config(path):
     return cfg
 
 
+def pursuit_target(points, requested):
+    # First forward intersection of the lookahead circle with the observed polyline.
+    target=points[0].copy()
+    if requested>np.linalg.norm(points[0]):
+        target=points[-1].copy()
+        for i,(a,b) in enumerate(zip(points[:-1],points[1:])):
+            d=b-a;aa=float(d@d);bb=2*float(a@d);cc=float(a@a-requested**2)
+            disc=bb*bb-4*aa*cc
+            if aa<1e-12 or disc<0:continue
+            roots=sorted([(-bb-math.sqrt(disc))/(2*aa),(-bb+math.sqrt(disc))/(2*aa)])
+            root=next((v for v in roots if 0<=v<=1),None)
+            if root is not None:
+                target=a+root*d;break
+    return target
+
+
 class GroundProjector:
     def __init__(self, config):
         self.cfg = config
@@ -433,20 +449,8 @@ class VisualPurePursuit:
             self.last_stamp = None
             out.update(reason='INVALID_GROUND_PATH', metric_reason='INVALID_GROUND_PATH')
             return out
-        distance=np.linalg.norm(points,axis=1)
-        # First forward intersection of the lookahead circle with the observed polyline.
-        target=points[0].copy()
         requested=c['lookahead_m']
-        if requested>distance[0]:
-            target=points[-1].copy()
-            for i,(a,b) in enumerate(zip(points[:-1],points[1:])):
-                d=b-a;aa=float(d@d);bb=2*float(a@d);cc=float(a@a-requested**2)
-                disc=bb*bb-4*aa*cc
-                if aa<1e-12 or disc<0:continue
-                roots=sorted([(-bb-math.sqrt(disc))/(2*aa),(-bb+math.sqrt(disc))/(2*aa)])
-                root=next((v for v in roots if 0<=v<=1),None)
-                if root is not None:
-                    target=a+root*d;break
+        target=pursuit_target(points, requested)
         actual=float(np.linalg.norm(target));curvature=2*float(target[1])/(actual*actual)
         desired=math.atan(c['wheelbase']*curvature)
         bounded=float(np.clip(desired,-c['max_steering'],c['max_steering']))
