@@ -17,10 +17,13 @@ bash scripts/e4.sh build
 | 目的 | 命令 |
 |---|---|
 | 有标线直道自主起步 | `bash scripts/e4_quick_test.sh` |
+| 静止检查 GEM07 巡线和速度请求（观察模式） | `bash scripts/e4_quick_test.sh --observe` |
 | 巡线并按 STOP 牌停车 | `bash scripts/e4_quick_test.sh --stop-sign` |
 | 方向盘和踏板人工跑圈，同时采集 SLY 感知 | `bash scripts/e4_quick_test.sh record-lap` |
 
 自动模式下，车辆静止、空挡、前方可通行时，聚焦“GEM07 · 操作员”窗口。显示 `AWAIT_OPERATOR` 后按一次 **E**。等待有效中心线时保持窗口焦点；有许可且路径稳定后自动起步。
+
+观察模式使用同一套 GEM07 相机、中心线与 Pure Pursuit 配置，适配器以 dry-run 启动。另开终端查看 `ros2 topic echo /sly/auto/status` 和 `ros2 topic echo /sly/control/request`。直道居中时应持续看到 `TRACKING` 和正速度请求；若显示 `WAIT_LANE`，查看 `/sly/lane/path_frame` 的时间戳、有效标记和原因。结束观察会话后再启动自动测试。快速脚本默认使用脚本所在仓库，也可用 `SLY_PROJECT_DIR` 指定车端工作副本。
 
 | 按键 | 作用 |
 |---|---|

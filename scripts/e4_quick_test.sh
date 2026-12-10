@@ -24,6 +24,9 @@ mode=auto
 if [[ ${1:-} == record-lap ]]; then
     mode=manual
     shift
+elif [[ ${1:-} == --observe ]]; then
+    mode=observe
+    shift
 fi
 task_args=()
 if [[ $mode == auto && ${1:-} == --stop-sign ]]; then
@@ -31,11 +34,11 @@ if [[ $mode == auto && ${1:-} == --stop-sign ]]; then
     shift
 fi
 model=${1:-night}
-[[ $# -le 1 && ( $model == night || $model == v3 ) ]] || { echo '用法：bash e4_quick_test.sh [record-lap|--stop-sign] [night|v3]'; exit 2; }
+[[ $# -le 1 && ( $model == night || $model == v3 ) ]] || { echo '用法：bash e4_quick_test.sh [record-lap|--observe|--stop-sign] [night|v3]'; exit 2; }
 for tool in gnome-terminal script; do command -v "$tool" >/dev/null || { echo "缺少 $tool，请使用指南的四终端命令"; exit 1; }; done
 [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || { echo '请在 GEM07 图形桌面终端运行'; exit 1; }
 self=$(realpath "$0")
-root=${SLY_PROJECT_DIR:-$HOME/sly_public}
+root=${SLY_PROJECT_DIR:-$(dirname "$(dirname "$self")")}
 [[ -f $root/scripts/e4.sh ]] || { echo "未找到 $root/scripts/e4.sh"; exit 1; }
 export SLY_PROJECT_DIR=$(cd "$root" && pwd)
 mkdir -p "$SLY_PROJECT_DIR/results/e4"
@@ -53,6 +56,8 @@ open_role devices devices
 open_role record record fusion
 if [[ $mode == manual ]]; then
     open_role perception perception --model "$model" --device cuda-private --diagnostics
+elif [[ $mode == observe ]]; then
+    open_role stack stack --observe --model "$model" --device cuda-private --diagnostics
 else
     open_role stack stack --model "$model" --device cuda-private --diagnostics "${task_args[@]}"
     open_role operator operator

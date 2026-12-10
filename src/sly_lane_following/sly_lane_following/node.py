@@ -103,7 +103,7 @@ class LaneNode(Node):
         self.images, self.infos = OrderedDict(), OrderedDict()
         self.last_clock = self.get_clock().now().nanoseconds
         self.last_received = self.last_clock
-        self.last_paired_clock = self.last_clock
+        self.waiting_for_info = None
         self.last_processed = None
         self.last_source = None
         self.last_decoded = None
@@ -150,6 +150,7 @@ class LaneNode(Node):
         if self.servo: self.servo.reset()
         self.images.clear()
         self.infos.clear()
+        self.waiting_for_info = None
         self.last_processed = self.last_source = None
         self.last_decoded = self.last_header = None
         self.last_footprint = None
@@ -160,7 +161,6 @@ class LaneNode(Node):
         if now < self.last_clock:
             self.reset()
             self.last_received = now
-            self.last_paired_clock = now
         self.last_clock = now
         return now
 
@@ -175,7 +175,8 @@ class LaneNode(Node):
         stamp = stamp_ns(msg.header)
         if self.last_source is not None and stamp < self.last_source - 1_000_000_000:
             self.reset()
-            self.last_paired_clock = now
+        if now - self.last_received > self.timeout * 1e9:
+            self.waiting_for_info = None
         self.last_source = stamp
         self.last_received = now
         self.timeout_sent = False
@@ -202,14 +203,19 @@ class LaneNode(Node):
             return
         paired = [t for t in newer if t in self.infos]
         if not paired:
-            # Wait briefly for the same stamped CameraInfo, never borrow old intrinsics.
-            if (now - self.last_paired_clock) / 1e9 > 0.2:
-                self.failure("CAMERA_INFO_MISSING", self.images[max(newer)].header)
+            # Report the image that actually waited, even if a newer one just arrived.
+            if self.waiting_for_info is None:
+                self.waiting_for_info = now, self.images[max(newer)].header
+            else:
+                since, header = self.waiting_for_info
+                if now - since > 200_000_000:
+                    self.failure("CAMERA_INFO_MISSING", header)
+                    self.waiting_for_info = now, self.images[max(newer)].header
             return
         stamp = max(paired)
         image = self.images[stamp]
         info = self.infos[stamp]
-        self.last_paired_clock = now
+        self.waiting_for_info = None
         self.last_processed = stamp
         if (now - stamp) / 1e9 > self.timeout:
             self.failure("STALE_IMAGE_HEADER", image.header)
